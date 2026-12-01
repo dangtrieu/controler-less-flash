@@ -1,10 +1,15 @@
 /**
  * ASIAHORSE UMBRA ARGB & PWM HUB (UMBRA V2) - QinHeng CH55x USB HID Protocol
- * VID: 0x1A86 | PID: 0xFE05 | Device String: USBFAN
+ * Verified Windows PnP Hardware IDs:
+ * - USB\VID_1A86&PID_FE04\125 (USB Input Device)
+ * - HID\VID_1A86&PID_FE04\9&24D97089&0&0000 (HID-compliant vendor-defined device)
+ * VID: 0x1A86 | Primary PID: 0xFE04 | Fallback PID: 0xFE05 | Device String: USBFAN
  */
 
 export const ASIAHORSE_VID = 0x1A86;
-export const ASIAHORSE_PID = 0xFE05;
+export const ASIAHORSE_PID = 0xFE04;
+export const ASIAHORSE_PID_FALLBACK = 0xFE05;
+export const ASIAHORSE_SUPPORTED_PIDS = [ASIAHORSE_PID, ASIAHORSE_PID_FALLBACK] as const;
 export const DEVICE_STRING = 'USBFAN';
 export const CH55X_PAYLOAD_SIZE = 64; // 64 bytes payload (65 bytes total with Report ID at byte 0)
 export const MAX_HUB_POWER_WATTS = 20.0;

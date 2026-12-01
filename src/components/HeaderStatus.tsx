@@ -76,7 +76,7 @@ export const HeaderStatus: React.FC<HeaderStatusProps> = ({
           }`}
         >
           {isHardwareConnected
-            ? 'USB Connected (1A86:FE05)'
+            ? `USB Connected (1A86:${connectionInfo.productId.toString(16).toUpperCase()})`
             : 'Connect Hub (WebHID)'}
         </button>
       </div>

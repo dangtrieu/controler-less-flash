@@ -479,9 +479,9 @@ export default function App() {
                 <span aria-hidden="true"> · </span>
                 <span>VID: 0x1A86</span>
                 <span aria-hidden="true"> · </span>
-                <span>PID: 0xFE05</span>
+                <span>PID: 0xFE04 / 0xFE05</span>
                 <span aria-hidden="true"> · </span>
-                <span>String: {DEVICE_STRING}</span>
+                <span>HID\VID_1A86&amp;PID_FE04</span>
               </div>
               <h1 className="text-xl sm:text-2xl font-bold text-slate-100 mt-1 font-display">
                 Bảng Điều khiển Trực tiếp USB HID &amp; Đồng bộ 10 Kênh Jonsbo ZA
@@ -549,8 +549,8 @@ export default function App() {
                 <Usb className="w-4 h-4 text-amber-400 shrink-0" />
                 <span>
                   {connectionInfo.mode === 'webhid'
-                    ? 'USB Connected (1A86:FE05)'
-                    : 'Virtual USBFAN Ready (0xFE05)'}
+                    ? `USB Connected (1A86:${connectionInfo.productId.toString(16).toUpperCase()})`
+                    : 'Virtual USBFAN Ready (0xFE04)'}
                 </span>
               </div>
               <div className="text-slate-400 mt-0.5 font-mono">

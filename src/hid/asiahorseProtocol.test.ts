@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ASIAHORSE_PID,
+  ASIAHORSE_PID_FALLBACK,
+  ASIAHORSE_SUPPORTED_PIDS,
   ASIAHORSE_VID,
   applyBrightnessScale,
   buildCh55xHidPacket,
@@ -17,9 +19,11 @@ import {
   temperatureToThermalColor,
 } from '../engine/effectsEngine';
 
-test('CH55x protocol constants match ASIAHORSE UMBRA V2 specification', () => {
+test('CH55x protocol constants match verified Windows PnP ASIAHORSE UMBRA V2 (0x1A86:0xFE04 + 0xFE05 fallback)', () => {
   assert.equal(ASIAHORSE_VID, 0x1A86);
-  assert.equal(ASIAHORSE_PID, 0xFE05);
+  assert.equal(ASIAHORSE_PID, 0xFE04);
+  assert.equal(ASIAHORSE_PID_FALLBACK, 0xFE05);
+  assert.deepEqual(ASIAHORSE_SUPPORTED_PIDS, [0xFE04, 0xFE05]);
   assert.equal(CH55X_PAYLOAD_SIZE, 64);
 });
 

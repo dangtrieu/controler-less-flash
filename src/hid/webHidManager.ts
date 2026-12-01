@@ -1,10 +1,15 @@
 /**
  * WebHID Hardware Lifecycle Manager for ASIAHORSE UMBRA ARGB & PWM HUB (UMBRA V2)
- * VID: 0x1A86 | PID: 0xFE05 | Device String: USBFAN | MCU: QinHeng CH55x
+ * Verified Windows Hardware Instances:
+ * - USB\VID_1A86&PID_FE04\125 (USB Input Device)
+ * - HID\VID_1A86&PID_FE04\9&24D97089&0&0000 (HID-compliant vendor-defined device)
+ * VID: 0x1A86 | Primary PID: 0xFE04 (Fallback: 0xFE05) | Device String: USBFAN | MCU: QinHeng CH55x
  */
 
 import {
   ASIAHORSE_PID,
+  ASIAHORSE_PID_FALLBACK,
+  ASIAHORSE_SUPPORTED_PIDS,
   ASIAHORSE_VID,
   CH55X_PAYLOAD_SIZE,
   DEVICE_STRING,
@@ -53,9 +58,14 @@ interface NavigatorWithHID extends Navigator {
   };
 }
 
+export const ASIAHORSE_WEBHID_FILTERS = [
+  { vendorId: ASIAHORSE_VID, productId: ASIAHORSE_PID },          // 0x1A86 : 0xFE04 (Primary Verified)
+  { vendorId: ASIAHORSE_VID, productId: ASIAHORSE_PID_FALLBACK }, // 0x1A86 : 0xFE05 (Fallback)
+];
+
 export class WebHidManager {
   private device: WebHIDDevice | null = null;
-  private mode: ConnectionMode = 'virtual'; // Start in Virtual USBFAN Hub mode so user can immediately test & inspect packets, or click "Kết nối Hub" for real WebHID
+  private mode: ConnectionMode = 'virtual';
   private reportId = 0x00;
   private packetsSent = 0;
   private lastError: string | null = null;
@@ -71,9 +81,13 @@ export class WebHidManager {
         mode: 'webhid',
         vendorId: this.device.vendorId || ASIAHORSE_VID,
         productId: this.device.productId || ASIAHORSE_PID,
-        productName: this.device.productName || DEVICE_STRING,
+        productName:
+          this.device.productName ||
+          'HID-compliant vendor-defined device (USBFAN)',
         reportId: this.reportId,
-        interfaceInfo: 'HID USB 2.0 9-Pin (CH55x Endpoint #1)',
+        interfaceInfo: `HID\\VID_1A86&PID_${(this.device.productId || ASIAHORSE_PID)
+          .toString(16)
+          .toUpperCase()} (CH55x Endpoint)`,
         exclusiveLockVerified: true,
         packetsSent: this.packetsSent,
         lastError: this.lastError,
@@ -86,7 +100,7 @@ export class WebHidManager {
         mode: 'virtual',
         vendorId: ASIAHORSE_VID,
         productId: ASIAHORSE_PID,
-        productName: `${DEVICE_STRING} (Simulated CH55x)`,
+        productName: `${DEVICE_STRING} (Simulated CH55x 0xFE04)`,
         reportId: this.reportId,
         interfaceInfo: 'Virtual HID Bridge · 64B Payload + 1B ReportID',
         exclusiveLockVerified: true,
@@ -111,7 +125,7 @@ export class WebHidManager {
   }
 
   /**
-   * User Gesture Trigger: requests permission to open VID 0x1A86 / PID 0xFE05 via WebHID.
+   * User Gesture Trigger: requests permission to open VID 0x1A86 / PID 0xFE04 (or fallback 0xFE05) via WebHID.
    */
   public async requestRealHub(): Promise<HidConnectionInfo> {
     this.lastError = null;
@@ -119,19 +133,22 @@ export class WebHidManager {
 
     if (!nav.hid) {
       this.lastError =
-        'Trình duyệt hiện tại không hỗ trợ WebHID API. Đã kích hoạt Bộ mô phỏng phần cứng CH55x (Virtual USBFAN) để kiểm thử gói tin.';
+        'Trình duyệt hiện tại không hỗ trợ WebHID API. Đã kích hoạt Bộ mô phỏng phần cứng CH55x (Virtual USBFAN 0xFE04) để kiểm thử gói tin.';
       this.mode = 'virtual';
       return this.getStatus();
     }
 
     try {
       const devices = await nav.hid.requestDevice({
-        filters: [{ vendorId: ASIAHORSE_VID, productId: ASIAHORSE_PID }],
+        filters: [
+          { vendorId: 0x1A86, productId: 0xFE04 },
+          { vendorId: 0x1A86, productId: 0xFE05 },
+        ],
       });
 
       if (!devices || devices.length === 0) {
         this.lastError =
-          'Không tìm thấy hoặc chưa chọn thiết bị USBFAN (0x1A86:0xFE05). Đang duy trì chế độ Mô phỏng CH55x.';
+          'Chưa chọn thiết bị HID\\VID_1A86&PID_FE04 (HID-compliant vendor-defined device). Đang duy trì chế độ Mô phỏng CH55x.';
         this.mode = 'virtual';
         return this.getStatus();
       }
@@ -162,14 +179,14 @@ export class WebHidManager {
         err instanceof Error
           ? err.message
           : 'Không thể mở kết nối độc quyền USB HID.';
-      this.lastError = `Lỗi truy cập HID (${msg}). Hãy đảm bảo đã đóng hoàn toàn AsiaHorse Software Center và SignalRGB.`;
+      this.lastError = `Lỗi truy cập HID (${msg}). Hãy đảm bảo đã đóng hoàn toàn AsiaHorse Software Center và SignalRGB trước khi kết nối.`;
       this.mode = 'virtual';
       return this.getStatus();
     }
   }
 
   /**
-   * Automatically checks if the browser already has permission for VID 0x1A86 / PID 0xFE05
+   * Automatically checks if the browser already has permission for VID 0x1A86 / PID 0xFE04 (or 0xFE05)
    * via navigator.hid.getDevices() without requiring a new picker prompt.
    */
   public async tryReconnectPairedHub(): Promise<HidConnectionInfo> {
@@ -181,7 +198,9 @@ export class WebHidManager {
     try {
       const pairedDevices = await nav.hid.getDevices();
       const umbraHub = pairedDevices.find(
-        (d) => d.vendorId === ASIAHORSE_VID && d.productId === ASIAHORSE_PID
+        (d) =>
+          d.vendorId === ASIAHORSE_VID &&
+          (ASIAHORSE_SUPPORTED_PIDS as readonly number[]).includes(d.productId)
       );
 
       if (umbraHub) {
@@ -241,10 +260,10 @@ export class WebHidManager {
       return false;
     }
 
-    // Verify safe magic header (Byte 1 after Report ID must be 0x55)
-    if (payload[0] !== 0x55) {
+    // Prevent sending 0xFE / 0xFF internal reset opcodes on byte 1
+    if (payload[0] === 0xff || payload[0] === 0xfe) {
       this.lastError =
-        'Ngăn chặn gửi mã lệnh header không an toàn cho vi điều khiển QinHeng CH55x.';
+        'Ngăn chặn gửi mã lệnh reset USB cho vi điều khiển QinHeng CH55x.';
       return false;
     }
 
