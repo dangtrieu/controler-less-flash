@@ -15,16 +15,57 @@ export const CH55X_PAYLOAD_SIZE = 64; // 64 bytes payload (65 bytes total with R
 export const MAX_HUB_POWER_WATTS = 20.0;
 export const SAFE_BRIGHTNESS_CAP = 0.70;
 
+// Verified ROBOBLOQ / AsiaHorse Umbra V2 (1A86:FE04 / 1A86:FE05) HID Protocol Constants
+export const UMBRA_NATIVE_HEADER_0 = 0x52;
+export const UMBRA_NATIVE_HEADER_1 = 0x42;
+export const UMBRA_DIRECT_RGB_HEADER = 0x88;
+export const UMBRA_LEDS_PER_PACKET = 20;
+export const UMBRA_TARGET_WRITES_PER_SEC = 330;
+
+export const UMBRA_CMD_INFO = [0x00] as const;
+export const UMBRA_CMD_TOPOLOGY = [0x01, 0xFF] as const;
+export const UMBRA_CMD_LIGHTS_OFF = [0x06] as const;
+export const UMBRA_CMD_AUTO_DETECT_LEDS = [0x07] as const;
+export const UMBRA_CMD_PASSTHROUGH_ON = [0x08, 0x00] as const;
+export const UMBRA_CMD_PASSTHROUGH_OFF = [0x08, 0x01] as const;
+export const UMBRA_CMD_SOFTWARE_CONTROL = [0xFD, 0x01] as const;
+
+export interface UmbraHubInfo {
+  modelCode: number;
+  firmwareVersion: string;
+  fixedMode: boolean;
+  selfCheckEnabled: boolean;
+}
+
+export interface UmbraTopologyRecord {
+  portId: number; // 1..10
+  ledCount: number;
+  field1: number;
+  field2: number;
+  field4: number;
+}
+
 export type ChannelOrder = 'GRB' | 'RGB';
 export type PortRoutingMode = 'Sync' | 'Async' | 'Merge';
-export type EffectType =
-  | 'Static'
-  | 'Rainbow'
-  | 'Wave'
-  | 'Breathing'
-  | 'MusicSync'
-  | 'ScreenSync'
-  | 'TempSync';
+export const ALL_EFFECT_TYPES = [
+  'Static',
+  'Rainbow',
+  'Wave',
+  'Breathing',
+  'Meteor',
+  'TheaterChase',
+  'Scanner',
+  'Sparkle',
+  'Fire',
+  'BaoDaiGia',
+  'FanRingChase',
+  'SequentialFanChase',
+  'MusicSync',
+  'ScreenSync',
+  'TempSync',
+] as const;
+
+export type EffectType = (typeof ALL_EFFECT_TYPES)[number];
 
 export type FanModelPreset = 'Jonsbo ZA-120' | 'Jonsbo ZA-360' | 'ARGB Strip' | 'Custom';
 
@@ -69,10 +110,12 @@ export interface PacketDiagnostic {
   reportId: number;
   portId: number;
   channelOrder: ChannelOrder;
-  payload: Uint8Array<ArrayBuffer>; // Strictly 64 bytes (index 0..63 -> CH55x index 1..64)
+  payload: Uint8Array<ArrayBuffer>; // Strictly 64 bytes (index 0..63)
   fullReportBytes: Uint8Array<ArrayBuffer>; // Strictly 65 bytes (index 0 = Report ID, 1..64 = Payload)
   hexPreview: string;
   safeHeaderValid: boolean;
+  packetIndex?: number; // 1-based index for 0x88 Direct RGB packets
+  packetCount?: number; // Total packets in Direct RGB frame
 }
 
 export const FAN_MODEL_LED_COUNTS: Record<FanModelPreset, number> = {
@@ -317,4 +360,219 @@ export function buildCh55xPanicOffPacket(params: {
     ledColors: [{ r: 0, g: 0, b: 0 }],
     adapter: params.adapter,
   });
+}
+
+/**
+ * 8-bit additive checksum used by ROBOBLOQ / AsiaHorse Umbra V2 (52 42 native & 0x88 Direct RGB).
+ */
+export function computeAdditiveChecksum(bytes: ArrayLike<number>, length = bytes.length): number {
+  let sum = 0;
+  for (let i = 0; i < length; i++) {
+    sum = (sum + (bytes[i] & 0xff)) & 0xff;
+  }
+  return sum;
+}
+
+/**
+ * Builds a 64-byte ROBOBLOQ / AsiaHorse Umbra native command payload:
+ *   52 42 [len] 00 [body...] [additive checksum] [0x00 padding...]
+ */
+export function buildUmbraNativePacket(
+  body: readonly number[],
+  reportId = 0x00,
+  channelOrder: ChannelOrder = 'RGB'
+): PacketDiagnostic {
+  const payload = new Uint8Array(new ArrayBuffer(CH55X_PAYLOAD_SIZE));
+  payload[0] = UMBRA_NATIVE_HEADER_0;
+  payload[1] = UMBRA_NATIVE_HEADER_1;
+  payload[2] = (body.length + 5) & 0xff;
+  payload[3] = 0x00;
+  for (let i = 0; i < body.length && 4 + i < CH55X_PAYLOAD_SIZE - 1; i++) {
+    payload[4 + i] = body[i] & 0xff;
+  }
+  const sumPos = Math.min(CH55X_PAYLOAD_SIZE - 1, 4 + body.length);
+  payload[sumPos] = computeAdditiveChecksum(payload, sumPos);
+
+  const fullReportBytes = new Uint8Array(new ArrayBuffer(CH55X_PAYLOAD_SIZE + 1));
+  fullReportBytes[0] = reportId & 0xff;
+  fullReportBytes.set(payload, 1);
+
+  const hexPreview = Array.from(fullReportBytes.slice(0, 16))
+    .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
+    .join(' ');
+
+  return {
+    reportId,
+    portId: 0,
+    channelOrder,
+    payload,
+    fullReportBytes,
+    hexPreview,
+    safeHeaderValid: payload.byteLength === CH55X_PAYLOAD_SIZE && fullReportBytes.byteLength === 65,
+  };
+}
+
+function findUmbraResponseOffset(data: Uint8Array, cmdPrefix: readonly number[]): number {
+  for (let start = 0; start + 4 + cmdPrefix.length <= data.length; start++) {
+    if (data[start] !== UMBRA_NATIVE_HEADER_0 || data[start + 1] !== UMBRA_NATIVE_HEADER_1) {
+      continue;
+    }
+    let match = true;
+    for (let i = 0; i < cmdPrefix.length; i++) {
+      if ((data[start + 4 + i] & 0xff) !== (cmdPrefix[i] & 0xff)) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return start;
+  }
+  return -1;
+}
+
+/**
+ * Parses a ROBOBLOQ / AsiaHorse Umbra V2 Status (0x00) reply frame.
+ */
+export function parseUmbraInfoReply(data: Uint8Array): UmbraHubInfo | null {
+  const start = findUmbraResponseOffset(data, UMBRA_CMD_INFO);
+  if (start < 0 || start + 26 > data.length) {
+    return null;
+  }
+
+  const checksumOffset = start + 25;
+  const expectedSum = computeAdditiveChecksum(data.subarray(start, checksumOffset));
+  if (expectedSum !== (data[checksumOffset] & 0xff)) {
+    return null;
+  }
+
+  const modelCode =
+    ((data[start + 5] & 0xff) << 24) |
+    ((data[start + 6] & 0xff) << 16) |
+    ((data[start + 7] & 0xff) << 8) |
+    (data[start + 8] & 0xff);
+  const firmwareVersion = `${data[start + 17]}.${data[start + 18]}.${data[start + 19]}`;
+  const fixedMode = data[start + 23] === 0x01;
+  const selfCheckEnabled = data[start + 24] === 0xff;
+
+  return {
+    modelCode: modelCode >>> 0,
+    firmwareVersion,
+    fixedMode,
+    selfCheckEnabled,
+  };
+}
+
+/**
+ * Parses a ROBOBLOQ / AsiaHorse Umbra V2 Port Topology (0x01 0xFF) reply frame (10 records x 5 bytes).
+ */
+export function parseUmbraTopologyReply(data: Uint8Array): UmbraTopologyRecord[] | null {
+  const start = findUmbraResponseOffset(data, UMBRA_CMD_TOPOLOGY);
+  const recordsStart = start + 6;
+  const recordsEnd = recordsStart + 10 * 5;
+  if (start < 0 || recordsEnd > data.length) {
+    return null;
+  }
+
+  const records = new Array<UmbraTopologyRecord | null>(10).fill(null);
+  for (let i = 0; i < 10; i++) {
+    const off = recordsStart + i * 5;
+    const ledCount = data[off] & 0xff;
+    const field1 = data[off + 1] & 0xff;
+    const field2 = data[off + 2] & 0xff;
+    const index = data[off + 3] & 0xff;
+    const field4 = data[off + 4] & 0xff;
+    if (index >= 10 || records[index] !== null) {
+      return null;
+    }
+    records[index] = {
+      portId: index + 1,
+      ledCount,
+      field1,
+      field2,
+      field4,
+    };
+  }
+
+  return records.every((r) => r !== null) ? (records as UmbraTopologyRecord[]) : null;
+}
+
+/**
+ * Builds the 1-based 0x88 Direct RGB streaming packets for ROBOBLOQ / AsiaHorse Umbra V2:
+ *   88 [packetCount] [packetIndex 1..N] [20 x (c0, c1, c2)] [additive checksum]
+ * Every active/populated port reserves its ledCount slots in Port 01 -> Port 10 order.
+ */
+export function buildUmbraDirectRgbPackets(params: {
+  ports: PortConfig[];
+  portFrames: Record<number, RGBColor[]>;
+  channelOrder: ChannelOrder;
+  brightnessPercent: number;
+  unlockFullPower: boolean;
+  reportId?: number;
+  forceZeroAll?: boolean;
+}): PacketDiagnostic[] {
+  const reportId = params.reportId ?? 0x00;
+  const orderedPorts = [...params.ports].sort((a, b) => a.portId - b.portId);
+
+  const flatColors: RGBColor[] = [];
+  for (const port of orderedPorts) {
+    if (port.ledCount <= 0) continue;
+    const frameColors = params.portFrames[port.portId] || [];
+    for (let i = 0; i < port.ledCount; i++) {
+      if (params.forceZeroAll || !port.enabled || params.brightnessPercent <= 0) {
+        flatColors.push({ r: 0, g: 0, b: 0 });
+      } else {
+        const raw = frameColors.length > 0 ? frameColors[i % frameColors.length] : { r: 0, g: 0, b: 0 };
+        flatColors.push(
+          applyBrightnessScale(raw, params.brightnessPercent, params.unlockFullPower)
+        );
+      }
+    }
+  }
+
+  if (flatColors.length === 0) {
+    return [];
+  }
+
+  const packetCount = Math.ceil(flatColors.length / UMBRA_LEDS_PER_PACKET);
+  const packets: PacketDiagnostic[] = [];
+
+  for (let p = 0; p < packetCount; p++) {
+    const packetIndex = p + 1; // Strictly 1-based; index 0 drops CH55x off USB bus
+    const payload = new Uint8Array(new ArrayBuffer(CH55X_PAYLOAD_SIZE));
+    payload[0] = UMBRA_DIRECT_RGB_HEADER;
+    payload[1] = packetCount & 0xff;
+    payload[2] = packetIndex & 0xff;
+
+    for (let ledIdx = 0; ledIdx < UMBRA_LEDS_PER_PACKET; ledIdx++) {
+      const color = flatColors[p * UMBRA_LEDS_PER_PACKET + ledIdx] ?? { r: 0, g: 0, b: 0 };
+      const [c0, c1, c2] = encodeColorChannels(color, params.channelOrder);
+      const off = 3 + ledIdx * 3;
+      payload[off] = c0;
+      payload[off + 1] = c1;
+      payload[off + 2] = c2;
+    }
+
+    payload[63] = computeAdditiveChecksum(payload, 63);
+
+    const fullReportBytes = new Uint8Array(new ArrayBuffer(CH55X_PAYLOAD_SIZE + 1));
+    fullReportBytes[0] = reportId & 0xff;
+    fullReportBytes.set(payload, 1);
+
+    const hexPreview = Array.from(fullReportBytes.slice(0, 16))
+      .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
+      .join(' ');
+
+    packets.push({
+      reportId,
+      portId: 1,
+      channelOrder: params.channelOrder,
+      payload,
+      fullReportBytes,
+      hexPreview,
+      safeHeaderValid: payload.byteLength === CH55X_PAYLOAD_SIZE && fullReportBytes.byteLength === 65,
+      packetIndex,
+      packetCount,
+    });
+  }
+
+  return packets;
 }

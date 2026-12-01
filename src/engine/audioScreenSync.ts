@@ -26,6 +26,11 @@ export class AudioScreenSyncController {
   private screenCanvas: HTMLCanvasElement | null = null;
   private screenCtx: CanvasRenderingContext2D | null = null;
   private liveScreenActive = false;
+  private onScreenEndedCallback: (() => void) | null = null;
+
+  public setOnScreenEnded(cb: (() => void) | null): void {
+    this.onScreenEndedCallback = cb;
+  }
 
   public isLiveAudioActive(): boolean {
     return this.liveAudioActive;
@@ -39,6 +44,7 @@ export class AudioScreenSyncController {
    * Starts real-time microphone/system audio frequency analysis via Web Audio API.
    */
   public async startLiveAudio(): Promise<{ ok: boolean; message: string }> {
+    this.stopLiveAudio();
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         return {
@@ -51,6 +57,9 @@ export class AudioScreenSyncController {
         video: false,
       });
       this.audioCtx = new AudioContext();
+      if (this.audioCtx.state === 'suspended') {
+        await this.audioCtx.resume();
+      }
       const source = this.audioCtx.createMediaStreamSource(this.micStream);
       this.analyser = this.audioCtx.createAnalyser();
       this.analyser.fftSize = 64;
@@ -60,7 +69,7 @@ export class AudioScreenSyncController {
       this.liveAudioActive = true;
       return { ok: true, message: 'Đã kết nối Web Audio AnalyserNode trực tiếp.' };
     } catch {
-      this.liveAudioActive = false;
+      this.stopLiveAudio();
       return {
         ok: false,
         message: 'Không cấp quyền Micro hoặc thiết bị không khả dụng. Đang chạy bộ tổng hợp xung nhạc tự động.',
@@ -125,6 +134,7 @@ export class AudioScreenSyncController {
    * Starts 30 FPS Screen Capture sampling via getDisplayMedia and offscreen <canvas>.
    */
   public async startLiveScreenCapture(): Promise<{ ok: boolean; message: string }> {
+    this.stopLiveScreenCapture();
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
         return {
@@ -133,13 +143,14 @@ export class AudioScreenSyncController {
         };
       }
       this.screenStream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: 30, width: 320, height: 180 },
+        video: { frameRate: { ideal: 30 } },
         audio: false,
       });
 
       this.screenVideo = document.createElement('video');
       this.screenVideo.srcObject = this.screenStream;
       this.screenVideo.muted = true;
+      this.screenVideo.playsInline = true;
       await this.screenVideo.play();
 
       this.screenCanvas = document.createElement('canvas');
@@ -150,11 +161,12 @@ export class AudioScreenSyncController {
 
       this.screenStream.getVideoTracks()[0]?.addEventListener('ended', () => {
         this.stopLiveScreenCapture();
+        this.onScreenEndedCallback?.();
       });
 
       return { ok: true, message: 'Đã kích hoạt lấy mẫu màn hình 30 FPS (Curtain Mode).' };
     } catch {
-      this.liveScreenActive = false;
+      this.stopLiveScreenCapture();
       return {
         ok: false,
         message: 'Đã hủy chia sẻ màn hình hoặc môi trường hạn chế quyền. Đang chạy Curtain Mode mô phỏng.',

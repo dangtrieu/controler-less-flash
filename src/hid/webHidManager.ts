@@ -11,8 +11,22 @@ import {
   ASIAHORSE_PID_FALLBACK,
   ASIAHORSE_SUPPORTED_PIDS,
   ASIAHORSE_VID,
+  buildUmbraNativePacket,
   CH55X_PAYLOAD_SIZE,
   DEVICE_STRING,
+  PacketDiagnostic,
+  parseUmbraInfoReply,
+  parseUmbraTopologyReply,
+  UMBRA_CMD_AUTO_DETECT_LEDS,
+  UMBRA_CMD_INFO,
+  UMBRA_CMD_LIGHTS_OFF,
+  UMBRA_CMD_PASSTHROUGH_OFF,
+  UMBRA_CMD_PASSTHROUGH_ON,
+  UMBRA_CMD_SOFTWARE_CONTROL,
+  UMBRA_CMD_TOPOLOGY,
+  UMBRA_DIRECT_RGB_HEADER,
+  UmbraHubInfo,
+  UmbraTopologyRecord,
 } from './asiahorseProtocol';
 
 export type ConnectionMode = 'disconnected' | 'webhid' | 'virtual';
@@ -28,6 +42,11 @@ export interface HidConnectionInfo {
   packetsSent: number;
   lastError: string | null;
   webHidSupported: boolean;
+  firmwareVersion: string | null;
+  modelCode: number | null;
+  softwareControlEnabled: boolean;
+  detectedTopology: UmbraTopologyRecord[] | null;
+  lastReplyHex: string | null;
 }
 
 // Type declarations for WebHID API (Chromium browsers)
@@ -36,6 +55,11 @@ interface WebHIDCollection {
   usage?: number;
   outputReports?: Array<{ reportId?: number }>;
   featureReports?: Array<{ reportId?: number }>;
+}
+
+interface WebHIDInputReportEvent {
+  reportId: number;
+  data: DataView;
 }
 
 interface WebHIDDevice {
@@ -47,20 +71,43 @@ interface WebHIDDevice {
   open(): Promise<void>;
   close(): Promise<void>;
   sendReport(reportId: number, data: BufferSource): Promise<void>;
+  addEventListener?(
+    type: 'inputreport',
+    listener: (event: WebHIDInputReportEvent) => void
+  ): void;
+  removeEventListener?(
+    type: 'inputreport',
+    listener: (event: WebHIDInputReportEvent) => void
+  ): void;
 }
 
 interface NavigatorWithHID extends Navigator {
   hid?: {
     requestDevice(options: {
-      filters: Array<{ vendorId: number; productId: number }>;
+      filters: Array<{
+        vendorId: number;
+        productId: number;
+        usagePage?: number;
+        usage?: number;
+      }>;
     }): Promise<WebHIDDevice[]>;
     getDevices(): Promise<WebHIDDevice[]>;
+    addEventListener?(
+      type: 'connect' | 'disconnect',
+      listener: (event: { device: WebHIDDevice }) => void
+    ): void;
+    removeEventListener?(
+      type: 'connect' | 'disconnect',
+      listener: (event: { device: WebHIDDevice }) => void
+    ): void;
   };
 }
 
 export const ASIAHORSE_WEBHID_FILTERS = [
-  { vendorId: ASIAHORSE_VID, productId: ASIAHORSE_PID },          // 0x1A86 : 0xFE04 (Primary Verified)
-  { vendorId: ASIAHORSE_VID, productId: ASIAHORSE_PID_FALLBACK }, // 0x1A86 : 0xFE05 (Fallback)
+  { vendorId: ASIAHORSE_VID, productId: ASIAHORSE_PID, usagePage: 0xff00, usage: 0x0001 },
+  { vendorId: ASIAHORSE_VID, productId: ASIAHORSE_PID_FALLBACK, usagePage: 0xff00, usage: 0x0001 },
+  { vendorId: ASIAHORSE_VID, productId: ASIAHORSE_PID },
+  { vendorId: ASIAHORSE_VID, productId: ASIAHORSE_PID_FALLBACK },
 ];
 
 export class WebHidManager {
@@ -69,6 +116,12 @@ export class WebHidManager {
   private reportId = 0x00;
   private packetsSent = 0;
   private lastError: string | null = null;
+  private hubInfo: UmbraHubInfo | null = null;
+  private detectedTopology: UmbraTopologyRecord[] | null = null;
+  private softwareControlEnabled = false;
+  private lastReplyHex: string | null = null;
+  private replyWaiters: Array<(bytes: Uint8Array) => void> = [];
+  private boundInputListener: ((event: WebHIDInputReportEvent) => void) | null = null;
 
   public isWebHidSupported(): boolean {
     return typeof navigator !== 'undefined' && 'hid' in navigator;
@@ -83,15 +136,22 @@ export class WebHidManager {
         productId: this.device.productId || ASIAHORSE_PID,
         productName:
           this.device.productName ||
-          'HID-compliant vendor-defined device (USBFAN)',
+          'ROBOBLOQ ARGB2 (AsiaHorse Umbra V2)',
         reportId: this.reportId,
         interfaceInfo: `HID\\VID_1A86&PID_${(this.device.productId || ASIAHORSE_PID)
           .toString(16)
-          .toUpperCase()} (CH55x Endpoint)`,
+          .toUpperCase()} · UsagePage 0xFF00${
+          this.hubInfo ? ` · FW ${this.hubInfo.firmwareVersion}` : ''
+        }`,
         exclusiveLockVerified: true,
         packetsSent: this.packetsSent,
         lastError: this.lastError,
         webHidSupported: supported,
+        firmwareVersion: this.hubInfo?.firmwareVersion ?? null,
+        modelCode: this.hubInfo?.modelCode ?? null,
+        softwareControlEnabled: this.softwareControlEnabled,
+        detectedTopology: this.detectedTopology,
+        lastReplyHex: this.lastReplyHex,
       };
     }
 
@@ -100,13 +160,18 @@ export class WebHidManager {
         mode: 'virtual',
         vendorId: ASIAHORSE_VID,
         productId: ASIAHORSE_PID,
-        productName: `${DEVICE_STRING} (Simulated CH55x 0xFE04)`,
+        productName: `${DEVICE_STRING} (Simulated ROBOBLOQ ARGB2 0xFE04)`,
         reportId: this.reportId,
-        interfaceInfo: 'Virtual HID Bridge · 64B Payload + 1B ReportID',
+        interfaceInfo: 'Virtual HID Bridge · 64B Payload (0x52 0x42 / 0x88) + 1B ReportID',
         exclusiveLockVerified: true,
         packetsSent: this.packetsSent,
         lastError: this.lastError,
         webHidSupported: supported,
+        firmwareVersion: null,
+        modelCode: null,
+        softwareControlEnabled: true,
+        detectedTopology: null,
+        lastReplyHex: this.lastReplyHex,
       };
     }
 
@@ -121,6 +186,204 @@ export class WebHidManager {
       packetsSent: this.packetsSent,
       lastError: this.lastError,
       webHidSupported: supported,
+      firmwareVersion: null,
+      modelCode: null,
+      softwareControlEnabled: false,
+      detectedTopology: null,
+      lastReplyHex: this.lastReplyHex,
+    };
+  }
+
+  private detectOutputReportId(device: WebHIDDevice): number {
+    if (!device.collections || device.collections.length === 0) {
+      return 0x00;
+    }
+    const vendorCol = device.collections.find(
+      (c) => c.usagePage === 0xff00 && c.outputReports && c.outputReports.length > 0
+    );
+    if (vendorCol?.outputReports?.[0]) {
+      return vendorCol.outputReports[0].reportId ?? 0x00;
+    }
+    for (const col of device.collections) {
+      if (col.outputReports && col.outputReports.length > 0) {
+        return col.outputReports[0].reportId ?? 0x00;
+      }
+    }
+    return 0x00;
+  }
+
+  private attachInputListener(device: WebHIDDevice): void {
+    this.detachInputListener();
+    if (!device.addEventListener) return;
+    this.boundInputListener = (event: WebHIDInputReportEvent) => {
+      const bytes = new Uint8Array(
+        event.data.buffer,
+        event.data.byteOffset,
+        event.data.byteLength
+      );
+      const copy = new Uint8Array(bytes);
+      this.lastReplyHex = Array.from(copy.slice(0, 26))
+        .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
+        .join(' ');
+      const waiters = [...this.replyWaiters];
+      for (const w of waiters) {
+        w(copy);
+      }
+    };
+    device.addEventListener('inputreport', this.boundInputListener);
+  }
+
+  private detachInputListener(): void {
+    if (this.device && this.boundInputListener && this.device.removeEventListener) {
+      this.device.removeEventListener('inputreport', this.boundInputListener);
+    }
+    this.boundInputListener = null;
+    this.replyWaiters = [];
+  }
+
+  private async sendNativeAndWaitReply<T>(
+    body: readonly number[],
+    parser: (data: Uint8Array) => T | null,
+    timeoutMs = 450
+  ): Promise<T | null> {
+    const pkt = buildUmbraNativePacket(body, this.reportId);
+    return new Promise<T | null>((resolve) => {
+      let settled = false;
+      const timer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this.replyWaiters = this.replyWaiters.filter((w) => w !== onReport);
+        resolve(null);
+      }, timeoutMs);
+
+      const onReport = (bytes: Uint8Array) => {
+        if (settled) return;
+        const parsed = parser(bytes);
+        if (parsed !== null) {
+          settled = true;
+          window.clearTimeout(timer);
+          this.replyWaiters = this.replyWaiters.filter((w) => w !== onReport);
+          resolve(parsed);
+        }
+      };
+
+      this.replyWaiters.push(onReport);
+      void this.sendFrameReport(pkt.reportId, pkt.payload).then((ok) => {
+        if (!ok && !settled) {
+          settled = true;
+          window.clearTimeout(timer);
+          this.replyWaiters = this.replyWaiters.filter((w) => w !== onReport);
+          resolve(null);
+        }
+      });
+    });
+  }
+
+  private async initializeConnectedHub(device: WebHIDDevice): Promise<void> {
+    this.device = device;
+    this.reportId = this.detectOutputReportId(device);
+    this.mode = 'webhid';
+    this.lastError = null;
+    this.attachInputListener(device);
+
+    const info = await this.sendNativeAndWaitReply(UMBRA_CMD_INFO, parseUmbraInfoReply);
+    if (info) {
+      this.hubInfo = info;
+    }
+
+    const topo = await this.sendNativeAndWaitReply(
+      UMBRA_CMD_TOPOLOGY,
+      parseUmbraTopologyReply
+    );
+    if (topo) {
+      this.detectedTopology = topo;
+    }
+
+    const fdPkt = buildUmbraNativePacket(UMBRA_CMD_SOFTWARE_CONTROL, this.reportId);
+    this.softwareControlEnabled = await this.sendFrameReport(fdPkt.reportId, fdPkt.payload);
+  }
+
+  public async queryTopology(): Promise<UmbraTopologyRecord[] | null> {
+    if (this.mode !== 'webhid' || !this.device?.opened) {
+      return null;
+    }
+    const topo = await this.sendNativeAndWaitReply(
+      UMBRA_CMD_TOPOLOGY,
+      parseUmbraTopologyReply
+    );
+    if (topo) {
+      this.detectedTopology = topo;
+    }
+    return topo;
+  }
+
+  public async enableSoftwareControl(): Promise<boolean> {
+    if (this.mode !== 'webhid' || !this.device?.opened) {
+      return false;
+    }
+    const fdPkt = buildUmbraNativePacket(UMBRA_CMD_SOFTWARE_CONTROL, this.reportId);
+    const ok = await this.sendFrameReport(fdPkt.reportId, fdPkt.payload);
+    this.softwareControlEnabled = ok;
+    return ok;
+  }
+
+  public async sendLightsOff(): Promise<boolean> {
+    const offPkt = buildUmbraNativePacket(UMBRA_CMD_LIGHTS_OFF, this.reportId);
+    return this.sendFrameReport(offPkt.reportId, offPkt.payload);
+  }
+
+  public async setPassthrough(enabled: boolean): Promise<boolean> {
+    const cmd = enabled ? UMBRA_CMD_PASSTHROUGH_ON : UMBRA_CMD_PASSTHROUGH_OFF;
+    const pkt = buildUmbraNativePacket(cmd, this.reportId);
+    return this.sendFrameReport(pkt.reportId, pkt.payload);
+  }
+
+  public async autoDetectLeds(): Promise<UmbraTopologyRecord[] | null> {
+    if (this.mode !== 'webhid' || !this.device?.opened) {
+      return null;
+    }
+    const pkt = buildUmbraNativePacket(UMBRA_CMD_AUTO_DETECT_LEDS, this.reportId);
+    await this.sendFrameReport(pkt.reportId, pkt.payload);
+    await new Promise((r) => window.setTimeout(r, 1800));
+
+    if (!this.device || !this.device.opened) {
+      await this.tryReconnectPairedHub();
+    } else {
+      await this.queryTopology();
+      await this.enableSoftwareControl();
+    }
+    return this.detectedTopology;
+  }
+
+  /**
+   * Registers a WebHID physical disconnect listener so unplugging the USB hub
+   * cleanly reverts to Virtual CH55x mode instead of throwing repeated send errors.
+   */
+  public attachDisconnectListener(
+    onDisconnect: (info: HidConnectionInfo) => void
+  ): () => void {
+    const nav = typeof navigator !== 'undefined' ? (navigator as NavigatorWithHID) : null;
+    if (!nav?.hid?.addEventListener) {
+      return () => {};
+    }
+
+    const handleDisconnect = (event: { device: WebHIDDevice }) => {
+      if (this.device && event.device === this.device) {
+        this.detachInputListener();
+        this.device = null;
+        this.hubInfo = null;
+        this.detectedTopology = null;
+        this.softwareControlEnabled = false;
+        this.mode = 'virtual';
+        this.lastError =
+          'Thiết bị USB HID (CH55x) đã ngắt kết nối. Đã chuyển về chế độ Mô phỏng Virtual CH55x.';
+        onDisconnect(this.getStatus());
+      }
+    };
+
+    nav.hid.addEventListener('disconnect', handleDisconnect);
+    return () => {
+      nav.hid?.removeEventListener?.('disconnect', handleDisconnect);
     };
   }
 
@@ -140,10 +403,7 @@ export class WebHidManager {
 
     try {
       const devices = await nav.hid.requestDevice({
-        filters: [
-          { vendorId: 0x1A86, productId: 0xFE04 },
-          { vendorId: 0x1A86, productId: 0xFE05 },
-        ],
+        filters: ASIAHORSE_WEBHID_FILTERS,
       });
 
       if (!devices || devices.length === 0) {
@@ -153,33 +413,30 @@ export class WebHidManager {
         return this.getStatus();
       }
 
-      const selected = devices[0];
+      const selected =
+        devices.find((d) =>
+          d.collections?.some((c) => c.usagePage === 0xff00 && c.outputReports?.length)
+        ) || devices[0];
+
       if (!selected.opened) {
         await selected.open();
       }
 
-      // Inspect collections to detect valid output reportId
-      let detectedReportId = 0x00;
-      if (selected.collections && selected.collections.length > 0) {
-        for (const col of selected.collections) {
-          if (col.outputReports && col.outputReports.length > 0) {
-            detectedReportId = col.outputReports[0].reportId ?? 0x00;
-            break;
-          }
-        }
-      }
-
-      this.device = selected;
-      this.reportId = detectedReportId;
-      this.mode = 'webhid';
-      this.lastError = null;
+      await this.initializeConnectedHub(selected);
       return this.getStatus();
     } catch (err: unknown) {
+      const errName = err instanceof Error ? err.name : '';
       const msg =
         err instanceof Error
           ? err.message
           : 'Không thể mở kết nối độc quyền USB HID.';
-      this.lastError = `Lỗi truy cập HID (${msg}). Hãy đảm bảo đã đóng hoàn toàn AsiaHorse Software Center và SignalRGB trước khi kết nối.`;
+
+      if (errName === 'AbortError' || errName === 'NotFoundError') {
+        this.lastError =
+          'Đã hủy hộp thoại chọn thiết bị WebHID. Đang duy trì chế độ Mô phỏng CH55x.';
+      } else {
+        this.lastError = `Lỗi truy cập HID (${msg}). Hãy đảm bảo đã đóng hoàn toàn AsiaHorse Software Center và SignalRGB trước khi kết nối.`;
+      }
       this.mode = 'virtual';
       return this.getStatus();
     }
@@ -197,29 +454,24 @@ export class WebHidManager {
 
     try {
       const pairedDevices = await nav.hid.getDevices();
-      const umbraHub = pairedDevices.find(
-        (d) =>
-          d.vendorId === ASIAHORSE_VID &&
-          (ASIAHORSE_SUPPORTED_PIDS as readonly number[]).includes(d.productId)
-      );
+      const umbraHub =
+        pairedDevices.find(
+          (d) =>
+            d.vendorId === ASIAHORSE_VID &&
+            (ASIAHORSE_SUPPORTED_PIDS as readonly number[]).includes(d.productId) &&
+            d.collections?.some((c) => c.usagePage === 0xff00 && c.outputReports?.length)
+        ) ||
+        pairedDevices.find(
+          (d) =>
+            d.vendorId === ASIAHORSE_VID &&
+            (ASIAHORSE_SUPPORTED_PIDS as readonly number[]).includes(d.productId)
+        );
 
       if (umbraHub) {
         if (!umbraHub.opened) {
           await umbraHub.open();
         }
-        let detectedReportId = 0x00;
-        if (umbraHub.collections && umbraHub.collections.length > 0) {
-          for (const col of umbraHub.collections) {
-            if (col.outputReports && col.outputReports.length > 0) {
-              detectedReportId = col.outputReports[0].reportId ?? 0x00;
-              break;
-            }
-          }
-        }
-        this.device = umbraHub;
-        this.reportId = detectedReportId;
-        this.mode = 'webhid';
-        this.lastError = null;
+        await this.initializeConnectedHub(umbraHub);
       }
     } catch {
       // Fall back to virtual mode if exclusive access is locked
@@ -235,6 +487,7 @@ export class WebHidManager {
   }
 
   public async disconnect(): Promise<HidConnectionInfo> {
+    this.detachInputListener();
     if (this.device && this.device.opened) {
       try {
         await this.device.close();
@@ -243,13 +496,18 @@ export class WebHidManager {
       }
     }
     this.device = null;
-    this.mode = 'disconnected';
+    this.hubInfo = null;
+    this.detectedTopology = null;
+    this.softwareControlEnabled = false;
+    this.reportId = 0x00;
+    this.lastError = null;
+    this.mode = 'virtual';
     return this.getStatus();
   }
 
   /**
    * Sends a strict 64-byte payload to the CH55x MCU.
-   * Refuses malformed byte lengths to prevent triggering CH55x internal USB bus reset.
+   * Refuses malformed byte lengths or 0-indexed 0x88 packets to protect the CH55x USB bus.
    */
   public async sendFrameReport(
     reportId: number,
@@ -260,10 +518,17 @@ export class WebHidManager {
       return false;
     }
 
-    // Prevent sending 0xFE / 0xFF internal reset opcodes on byte 1
+    // Prevent sending 0xFE / 0xFF internal reset opcodes on byte 0
     if (payload[0] === 0xff || payload[0] === 0xfe) {
       this.lastError =
         'Ngăn chặn gửi mã lệnh reset USB cho vi điều khiển QinHeng CH55x.';
+      return false;
+    }
+
+    // Prevent 0-based 0x88 Direct RGB packet index which drops CH55x off the USB bus
+    if (payload[0] === UMBRA_DIRECT_RGB_HEADER && payload[2] === 0) {
+      this.lastError =
+        'Ngăn chặn gửi gói Direct RGB 0x88 có chỉ số packet = 0 (bắt buộc 1-based).';
       return false;
     }
 
@@ -289,5 +554,17 @@ export class WebHidManager {
     }
 
     return false;
+  }
+
+  public async sendFramePackets(packets: PacketDiagnostic[]): Promise<boolean> {
+    let allOk = true;
+    for (const pkt of packets) {
+      const ok = await this.sendFrameReport(pkt.reportId, pkt.payload);
+      if (!ok) {
+        allOk = false;
+        break;
+      }
+    }
+    return allOk;
   }
 }

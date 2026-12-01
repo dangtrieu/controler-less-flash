@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ChannelOrder,
   hexToRgb,
@@ -55,9 +55,34 @@ export const ColorControl: React.FC<ColorControlProps> = ({
 }) => {
   const rgb = hexToRgb(primaryColorHex);
   const maxSliderValue = unlockFullPower ? 100 : SAFE_BRIGHTNESS_CAP * 100;
+  const [hexDraft, setHexDraft] = useState<string>(primaryColorHex);
+  const [rgbDraft, setRgbDraft] = useState<Partial<Record<'r' | 'g' | 'b', string>>>({});
 
-  const handleRgbInput = (channel: 'r' | 'g' | 'b', val: number) => {
-    const next = { ...rgb, [channel]: Math.max(0, Math.min(255, val || 0)) };
+  useEffect(() => {
+    setHexDraft(primaryColorHex);
+    setRgbDraft({});
+  }, [primaryColorHex]);
+
+  const handleHexChange = (rawValue: string) => {
+    const cleaned = rawValue.toUpperCase().replace(/[^#0-9A-F]/g, '');
+    const withHash = cleaned.startsWith('#') ? cleaned : `#${cleaned.replace(/#/g, '')}`;
+    const sliced = withHash.slice(0, 7);
+    setHexDraft(sliced);
+    if (/^#[0-9A-F]{6}$/.test(sliced)) {
+      onChangePrimaryColor(sliced);
+    }
+  };
+
+  const handleRgbChange = (channel: 'r' | 'g' | 'b', rawValue: string) => {
+    if (rawValue === '') {
+      setRgbDraft((prev) => ({ ...prev, [channel]: '' }));
+      return;
+    }
+    const parsed = parseInt(rawValue, 10);
+    if (Number.isNaN(parsed)) return;
+    const clamped = Math.max(0, Math.min(255, parsed));
+    setRgbDraft((prev) => ({ ...prev, [channel]: String(clamped) }));
+    const next = { ...rgb, [channel]: clamped };
     onChangePrimaryColor(rgbToHex(next));
   };
 
@@ -112,14 +137,10 @@ export const ColorControl: React.FC<ColorControlProps> = ({
             <input
               id="primary-hex-input"
               type="text"
-              value={primaryColorHex}
+              value={hexDraft}
               maxLength={7}
-              onChange={(e) => {
-                const v = e.target.value.toUpperCase();
-                if (/^#[0-9A-F]{0,6}$/.test(v)) {
-                  onChangePrimaryColor(v);
-                }
-              }}
+              onChange={(e) => handleHexChange(e.target.value)}
+              onBlur={() => setHexDraft(primaryColorHex)}
               className="w-24 px-2.5 py-2 text-xs font-mono bg-slate-950 border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-amber-400"
             />
 
@@ -141,8 +162,15 @@ export const ColorControl: React.FC<ColorControlProps> = ({
                     type="number"
                     min={0}
                     max={255}
-                    value={rgb[ch]}
-                    onChange={(e) => handleRgbInput(ch, parseInt(e.target.value, 10))}
+                    value={rgbDraft[ch] ?? String(rgb[ch])}
+                    onChange={(e) => handleRgbChange(ch, e.target.value)}
+                    onBlur={() =>
+                      setRgbDraft((prev) => {
+                        const next = { ...prev };
+                        delete next[ch];
+                        return next;
+                      })
+                    }
                     className="w-full text-xs font-mono text-right bg-transparent text-slate-100 tabular-nums focus:outline-none"
                   />
                 </div>

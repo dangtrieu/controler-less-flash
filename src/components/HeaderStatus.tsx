@@ -6,6 +6,7 @@ interface HeaderStatusProps {
   onNavigate: (section: 'workspace' | 'ports' | 'sync' | 'protocol') => void;
   connectionInfo: HidConnectionInfo;
   onConnectWebHid: () => void;
+  onDisconnectWebHid: () => void;
 }
 
 export const HeaderStatus: React.FC<HeaderStatusProps> = ({
@@ -13,6 +14,7 @@ export const HeaderStatus: React.FC<HeaderStatusProps> = ({
   onNavigate,
   connectionInfo,
   onConnectWebHid,
+  onDisconnectWebHid,
 }) => {
   const navItems: Array<{
     id: 'workspace' | 'ports' | 'sync' | 'protocol';
@@ -64,8 +66,8 @@ export const HeaderStatus: React.FC<HeaderStatusProps> = ({
         ))}
       </nav>
 
-      {/* Zone 3: 1 primary action */}
-      <div className="flex items-center gap-3 shrink-0">
+      {/* Zone 3: 1 primary action (+ disconnect when connected) */}
+      <div className="flex items-center gap-2 shrink-0">
         <button
           type="button"
           onClick={onConnectWebHid}
@@ -79,6 +81,15 @@ export const HeaderStatus: React.FC<HeaderStatusProps> = ({
             ? `USB Connected (1A86:${connectionInfo.productId.toString(16).toUpperCase()})`
             : 'Connect Hub (WebHID)'}
         </button>
+        {isHardwareConnected && (
+          <button
+            type="button"
+            onClick={onDisconnectWebHid}
+            className="px-3 py-2 text-xs font-semibold rounded-lg bg-slate-800 text-slate-200 hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Ngắt USB
+          </button>
+        )}
       </div>
     </header>
   );

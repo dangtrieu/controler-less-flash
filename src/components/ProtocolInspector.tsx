@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ASIAHORSE_PID,
   ASIAHORSE_VID,
@@ -16,6 +16,75 @@ interface ProtocolInspectorProps {
   onSendManualTestPacket: () => void;
 }
 
+const formatHexByte = (val: number): string =>
+  `0x${val.toString(16).padStart(2, '0').toUpperCase()}`;
+
+interface HexByteInputProps {
+  id: string;
+  value: number;
+  onCommit: (nextByte: number) => void;
+  className: string;
+}
+
+const HexByteInput: React.FC<HexByteInputProps> = ({
+  id,
+  value,
+  onCommit,
+  className,
+}) => {
+  const [draft, setDraft] = useState<string>(() => formatHexByte(value));
+
+  useEffect(() => {
+    setDraft(formatHexByte(value));
+  }, [value]);
+
+  const parseSafeHex = (raw: string): number | null => {
+    const cleaned = raw.replace(/^0x/i, '').trim();
+    if (!/^[0-9A-Fa-f]{1,2}$/.test(cleaned)) return null;
+    const parsed = parseInt(cleaned, 16);
+    if (Number.isNaN(parsed)) return null;
+    return Math.max(0, Math.min(254, parsed)); // Prevent 0xFF USB reset byte
+  };
+
+  const commitDraft = () => {
+    const parsed = parseSafeHex(draft);
+    if (parsed === null) {
+      setDraft(formatHexByte(value));
+      return;
+    }
+    onCommit(parsed);
+    setDraft(formatHexByte(parsed));
+  };
+
+  return (
+    <input
+      id={id}
+      type="text"
+      value={draft}
+      maxLength={4}
+      onChange={(e) => {
+        const raw = e.target.value.toUpperCase();
+        setDraft(raw);
+        const cleaned = raw.replace(/^0X/i, '').trim();
+        if (/^[0-9A-F]{2}$/.test(cleaned)) {
+          const parsed = parseInt(cleaned, 16);
+          if (!Number.isNaN(parsed)) {
+            onCommit(Math.max(0, Math.min(254, parsed)));
+          }
+        }
+      }}
+      onBlur={commitDraft}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          commitDraft();
+          e.currentTarget.blur();
+        }
+      }}
+      className={className}
+    />
+  );
+};
+
 export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
   packet,
   connectionInfo,
@@ -24,13 +93,6 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
   onSendManualTestPacket,
 }) => {
   const bytes = Array.from(packet.fullReportBytes);
-
-  const parseHexByte = (val: string, fallback: number): number => {
-    const cleaned = val.replace(/^0x/i, '').trim();
-    const parsed = parseInt(cleaned, 16);
-    if (Number.isNaN(parsed)) return fallback;
-    return Math.max(0, Math.min(254, parsed)); // Prevent 0xFF USB reset byte
-  };
 
   return (
     <section
@@ -82,15 +144,10 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
             <label htmlFor="adapter-report-id" className="text-slate-400">
               Report ID [0]:
             </label>
-            <input
+            <HexByteInput
               id="adapter-report-id"
-              type="text"
-              value={`0x${adapterConfig.reportId.toString(16).padStart(2, '0').toUpperCase()}`}
-              onChange={(e) =>
-                onChangeAdapterConfig({
-                  reportId: parseHexByte(e.target.value, adapterConfig.reportId),
-                })
-              }
+              value={adapterConfig.reportId}
+              onCommit={(nextByte) => onChangeAdapterConfig({ reportId: nextByte })}
               className="w-16 px-2 py-1 bg-slate-900 border border-slate-700 rounded text-amber-300 text-center tabular-nums"
             />
           </div>
@@ -99,15 +156,10 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
             <label htmlFor="adapter-magic-byte" className="text-slate-400">
               CH55x #1:
             </label>
-            <input
+            <HexByteInput
               id="adapter-magic-byte"
-              type="text"
-              value={`0x${adapterConfig.magicByte1.toString(16).padStart(2, '0').toUpperCase()}`}
-              onChange={(e) =>
-                onChangeAdapterConfig({
-                  magicByte1: parseHexByte(e.target.value, adapterConfig.magicByte1),
-                })
-              }
+              value={adapterConfig.magicByte1}
+              onCommit={(nextByte) => onChangeAdapterConfig({ magicByte1: nextByte })}
               className="w-16 px-2 py-1 bg-slate-900 border border-slate-700 rounded text-emerald-300 text-center tabular-nums"
             />
           </div>
@@ -116,15 +168,10 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
             <label htmlFor="adapter-opcode-byte" className="text-slate-400">
               CH55x #2:
             </label>
-            <input
+            <HexByteInput
               id="adapter-opcode-byte"
-              type="text"
-              value={`0x${adapterConfig.opcodeByte2.toString(16).padStart(2, '0').toUpperCase()}`}
-              onChange={(e) =>
-                onChangeAdapterConfig({
-                  opcodeByte2: parseHexByte(e.target.value, adapterConfig.opcodeByte2),
-                })
-              }
+              value={adapterConfig.opcodeByte2}
+              onCommit={(nextByte) => onChangeAdapterConfig({ opcodeByte2: nextByte })}
               className="w-16 px-2 py-1 bg-slate-900 border border-slate-700 rounded text-sky-300 text-center tabular-nums"
             />
           </div>
@@ -143,7 +190,7 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
         </div>
       </div>
 
-      {/* Packet Structure Legend (CH55x 1-Based Indexing Rule) */}
+      {/* Packet Structure Legend (ROBOBLOQ / Umbra V2 Direct RGB 0x88 or Native 0x52 0x42) */}
       <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 text-xs font-mono">
         <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
           <div className="text-slate-400">Byte 0 (Report ID)</div>
@@ -152,49 +199,66 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
           </div>
         </div>
         <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-          <div className="text-slate-400">CH55x #1 (Header)</div>
+          <div className="text-slate-400">Payload #0 (Header)</div>
           <div className="text-sm font-bold text-emerald-400 mt-0.5 tabular-nums">
-            0x{bytes[1].toString(16).padStart(2, '0').toUpperCase()} (Safe)
+            0x{bytes[1].toString(16).padStart(2, '0').toUpperCase()} (
+            {bytes[1] === 0x88 ? 'Direct RGB' : bytes[1] === 0x52 ? 'Native RB' : 'Custom'})
           </div>
         </div>
         <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-          <div className="text-slate-400">CH55x #2 (Opcode)</div>
+          <div className="text-slate-400">
+            {bytes[1] === 0x88 ? 'Payload #1 (Tổng gói)' : 'Payload #1'}
+          </div>
           <div className="text-sm font-bold text-sky-400 mt-0.5 tabular-nums">
-            0x{bytes[2].toString(16).padStart(2, '0').toUpperCase()} (Stream)
+            {bytes[1] === 0x88
+              ? `${bytes[2]} packets`
+              : `0x${bytes[2].toString(16).padStart(2, '0').toUpperCase()}`}
           </div>
         </div>
         <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-          <div className="text-slate-400">CH55x #3 (Cổng)</div>
+          <div className="text-slate-400">
+            {bytes[1] === 0x88 ? 'Payload #2 (Index 1..N)' : 'Payload #2 (Len)'}
+          </div>
           <div className="text-sm font-bold text-slate-100 mt-0.5 tabular-nums">
-            Port {String(bytes[3]).padStart(2, '0')}
+            {bytes[1] === 0x88
+              ? `#${bytes[3]} / ${bytes[2]}`
+              : `${bytes[3]} bytes`}
           </div>
         </div>
         <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-          <div className="text-slate-400">CH55x #4 (Số LED)</div>
+          <div className="text-slate-400">LED #1 ({packet.channelOrder})</div>
           <div className="text-sm font-bold text-slate-100 mt-0.5 tabular-nums">
-            {bytes[4]} LEDs
+            {bytes[4].toString(16).padStart(2, '0').toUpperCase()}{' '}
+            {bytes[5].toString(16).padStart(2, '0').toUpperCase()}{' '}
+            {bytes[6].toString(16).padStart(2, '0').toUpperCase()}
           </div>
         </div>
         <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-          <div className="text-slate-400">CH55x #5 (Kênh)</div>
+          <div className="text-slate-400">Kênh màu</div>
           <div className="text-sm font-bold text-slate-100 mt-0.5 tabular-nums">
-            {bytes[5] === 0x01 ? '0x01 (GRB)' : '0x02 (RGB)'}
+            {packet.channelOrder} (20 LED/gói)
           </div>
         </div>
         <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-          <div className="text-slate-400">CH55x #64 (Tail)</div>
+          <div className="text-slate-400">Byte #64 (Sum8)</div>
           <div className="text-sm font-bold text-purple-400 mt-0.5 tabular-nums">
             0x{bytes[64].toString(16).padStart(2, '0').toUpperCase()}
           </div>
         </div>
       </div>
 
+      {connectionInfo.lastReplyHex && (
+        <div className="px-3 py-2 rounded-lg bg-slate-950 border border-emerald-800/60 text-xs font-mono text-emerald-300 truncate">
+          Phản hồi từ Hub: {connectionInfo.lastReplyHex}
+        </div>
+      )}
+
       {/* 65-Byte Matrix Dump */}
       <div className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-xs overflow-x-auto">
         <div className="flex items-center justify-between text-slate-400 mb-2 pb-1.5 border-b border-slate-900">
           <span>
-            Chỉ số gói tin CH55x: Byte[0] = ReportID · Byte[1..6] = Header · Byte[7..63] = 19x{' '}
-            {packet.channelOrder} LED Data (0x00 padded) · Byte[64] = Tail
+            ROBOBLOQ / Umbra V2: Byte[0] = ReportID · Byte[1..3] = 88 Count Index(1..N) · Byte[4..63] = 20x{' '}
+            {packet.channelOrder} · Byte[64] = Sum8 Checksum
           </span>
           <span className="text-emerald-400">
             {packet.safeHeaderValid ? 'An toàn chống ngắt USB (65/65 Bytes)' : 'Lỗi khung'}
@@ -207,7 +271,7 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
             let styleClass = 'bg-slate-900/90 text-slate-300 border-slate-800';
             if (idx === 0) {
               styleClass = 'bg-amber-950/70 text-amber-300 border-amber-700/60 font-bold';
-            } else if (idx >= 1 && idx <= 6) {
+            } else if (idx >= 1 && idx <= 3) {
               styleClass = 'bg-emerald-950/60 text-emerald-300 border-emerald-800/60 font-semibold';
             } else if (idx === 64) {
               styleClass = 'bg-purple-950/60 text-purple-300 border-purple-800/60 font-semibold';

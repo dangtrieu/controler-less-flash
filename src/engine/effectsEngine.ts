@@ -132,6 +132,239 @@ export function temperatureToThermalColor(tempCelsius: number): RGBColor {
   return lerpColor(warm, hot, t);
 }
 
+export function scaleColor(color: RGBColor, factor: number): RGBColor {
+  const clamped = Math.max(0, Math.min(1, factor));
+  return {
+    r: Math.round(color.r * clamped),
+    g: Math.round(color.g * clamped),
+    b: Math.round(color.b * clamped),
+  };
+}
+
+function deterministicHash01(seed: number): number {
+  const x = Math.sin(seed * 12.9898) * 43758.5453;
+  return x - Math.floor(x);
+}
+
+interface EffectPixelInput {
+  effect: EffectType;
+  portId: number;
+  portLedCount: number;
+  ledIndex: number;
+  globalLedIndex: number;
+  isMerged: boolean;
+  fanIndex: number;
+  totalSequentialFans: number;
+  normalizedPos: number;
+  timeSec: number;
+  portPhaseShift: number;
+  baseColor: RGBColor;
+  primaryRgb: RGBColor;
+  secondaryRgb: RGBColor;
+  params: EngineStateParams;
+}
+
+function renderEffectPixel(input: EffectPixelInput): RGBColor {
+  const {
+    effect,
+    portId,
+    portLedCount,
+    ledIndex,
+    globalLedIndex,
+    isMerged,
+    fanIndex,
+    totalSequentialFans,
+    normalizedPos,
+    timeSec,
+    portPhaseShift,
+    baseColor,
+    primaryRgb,
+    secondaryRgb,
+    params,
+  } = input;
+
+  switch (effect) {
+    case 'Static':
+      return baseColor;
+
+    case 'Rainbow': {
+      const hue = (normalizedPos * 360 + timeSec * 120 + portPhaseShift * 60) % 360;
+      return hslToRgb(hue, 95, 55);
+    }
+
+    case 'Wave': {
+      const wave =
+        0.5 +
+        0.5 * Math.sin(normalizedPos * Math.PI * 2 * 1.5 - timeSec * 3.2 + portPhaseShift);
+      return lerpColor(baseColor, secondaryRgb, wave);
+    }
+
+    case 'Breathing': {
+      const pulse = 0.12 + 0.88 * (0.5 + 0.5 * Math.sin(timeSec * 2.4 + portPhaseShift));
+      return scaleColor(baseColor, pulse);
+    }
+
+    case 'Meteor': {
+      const tailLen = 0.35;
+      const headPos = (((timeSec * 0.65 + portPhaseShift * 0.25) % 1) + 1) % 1;
+      const dist = (((headPos - normalizedPos) % 1) + 1) % 1;
+      const backdrop = scaleColor(secondaryRgb, 0.08);
+      if (dist <= tailLen) {
+        const intensity = Math.pow(1 - dist / tailLen, 2.2);
+        return lerpColor(backdrop, baseColor, intensity);
+      }
+      return backdrop;
+    }
+
+    case 'TheaterChase': {
+      const step = Math.floor(timeSec * 8 + portPhaseShift * 3);
+      const phase = (((globalLedIndex - step) % 3) + 3) % 3;
+      return phase === 0 ? baseColor : scaleColor(secondaryRgb, 0.12);
+    }
+
+    case 'Scanner': {
+      const cycle = (((timeSec * 0.9 + portPhaseShift * 0.4) % 2) + 2) % 2;
+      const beamPos = cycle <= 1 ? cycle : 2 - cycle;
+      const dist = Math.abs(normalizedPos - beamPos);
+      const sigma = 0.085;
+      const glow = Math.exp(-(dist * dist) / (2 * sigma * sigma));
+      return lerpColor(scaleColor(secondaryRgb, 0.1), baseColor, glow);
+    }
+
+    case 'Sparkle': {
+      const tickRate = timeSec * 6;
+      const slot = Math.floor(tickRate);
+      const decay = 1 - (tickRate - slot) * 0.85;
+      const h = deterministicHash01(portId * 131 + ledIndex * 37 + slot * 911);
+      const ambient = scaleColor(secondaryRgb, 0.14);
+      if (h > 0.78) {
+        return lerpColor(ambient, baseColor, decay);
+      }
+      return ambient;
+    }
+
+    case 'Fire': {
+      const deepEmber: RGBColor = { r: 110, g: 12, b: 0 };
+      const flameOrange: RGBColor = { r: 255, g: 78, b: 0 };
+      const brightGold: RGBColor = { r: 255, g: 200, b: 45 };
+      const flicker =
+        0.5 +
+        0.3 * Math.sin(timeSec * 11.3 + normalizedPos * 9.0 + portId * 1.7) +
+        0.2 * Math.cos(timeSec * 17.7 - normalizedPos * 14.0 + ledIndex * 0.9);
+      const heat = Math.max(
+        0.05,
+        Math.min(1, (1 - normalizedPos * 0.45) * flicker + 0.25)
+      );
+      if (heat < 0.55) {
+        return lerpColor(deepEmber, flameOrange, heat / 0.55);
+      }
+      return lerpColor(flameOrange, brightGold, (heat - 0.55) / 0.45);
+    }
+
+    case 'BaoDaiGia': {
+      // Mix of fast flashing runner + crisp strobe pops; all other LEDs strictly OFF (0,0,0)
+      const headPos = (((timeSec * 0.85 + portPhaseShift * 0.3) % 1) + 1) % 1;
+      const dist = (((headPos - normalizedPos) % 1) + 1) % 1;
+      if (dist <= 0.14) {
+        const flashGate = Math.sin(timeSec * 18 + portPhaseShift) > -0.25 ? 1 : 0.25;
+        const tailFade = (1 - dist / 0.14) * flashGate;
+        return scaleColor(baseColor, Math.max(0.2, tailFade));
+      }
+
+      const tickRate = timeSec * 7;
+      const slot = Math.floor(tickRate);
+      const flashPhase = tickRate - slot;
+      if (flashPhase < 0.45) {
+        const h = deterministicHash01(portId * 193 + ledIndex * 53 + slot * 733);
+        if (h > 0.86) {
+          return scaleColor(secondaryRgb, 1 - flashPhase / 0.45);
+        }
+      }
+      return { r: 0, g: 0, b: 0 };
+    }
+
+    case 'FanRingChase': {
+      // Per-fan circular chasing arc (16 LEDs per Jonsbo ZA fan ring)
+      const ringSize = !isMerged && portLedCount < 16 ? portLedCount : 16;
+      const idxInRing = isMerged ? globalLedIndex % ringSize : ledIndex % ringSize;
+      const ringPos = idxInRing / ringSize;
+      const headPos = (((timeSec * 1.15 + portPhaseShift * 0.25) % 1) + 1) % 1;
+      const dist = (((headPos - ringPos) % 1) + 1) % 1;
+      const arcLen = 0.375; // ~6 LEDs chasing arc per 16-LED fan ring
+      if (dist <= arcLen) {
+        const t = dist / arcLen;
+        const arcColor = lerpColor(baseColor, secondaryRgb, t);
+        return scaleColor(arcColor, Math.pow(1 - t * 0.85, 1.4));
+      }
+      return { r: 0, g: 0, b: 0 };
+    }
+
+    case 'SequentialFanChase': {
+      // Runs chasing arc sequentially one fan after another across all fans, then loops back to fan #1
+      const totalFans = Math.max(1, totalSequentialFans);
+      const progress = (((timeSec * 0.9 + portPhaseShift * 0.5) % totalFans) + totalFans) % totalFans;
+      const activeFan = Math.floor(progress);
+      if (fanIndex !== activeFan) {
+        return { r: 0, g: 0, b: 0 };
+      }
+
+      const fanStartLed = Math.floor(ledIndex / 16) * 16;
+      const fanRingSize = Math.max(1, Math.min(16, portLedCount - fanStartLed));
+      const ringPos = (ledIndex - fanStartLed) / fanRingSize;
+      const headPos = progress - activeFan; // 0..1 revolution within the active fan
+      const dist = (((headPos - ringPos) % 1) + 1) % 1;
+      const arcLen = 0.4;
+      if (dist <= arcLen) {
+        const t = dist / arcLen;
+        const arcColor = lerpColor(baseColor, secondaryRgb, t);
+        return scaleColor(arcColor, Math.pow(1 - t * 0.85, 1.3));
+      }
+      return { r: 0, g: 0, b: 0 };
+    }
+
+    case 'MusicSync': {
+      const audio = params.audioLevels ?? {
+        bass: 0.5 + 0.45 * Math.abs(Math.sin(timeSec * 4.2)),
+        mid: 0.4 + 0.4 * Math.abs(Math.cos(timeSec * 3.1)),
+        treble: 0.3 + 0.5 * Math.abs(Math.sin(timeSec * 6.5)),
+      };
+      const energy =
+        normalizedPos < 0.4
+          ? audio.bass
+          : normalizedPos < 0.75
+          ? audio.mid
+          : audio.treble;
+      const threshold = (ledIndex % 16) / 16;
+      if (energy >= threshold) {
+        return lerpColor(baseColor, secondaryRgb, normalizedPos);
+      }
+      return scaleColor(baseColor, 0.12);
+    }
+
+    case 'ScreenSync': {
+      const zones = params.screenZoneColors;
+      if (zones && zones.length > 0) {
+        const zoneIndex = Math.min(
+          zones.length - 1,
+          Math.floor(normalizedPos * zones.length)
+        );
+        return zones[zoneIndex];
+      }
+      const curtainT = 0.5 + 0.5 * Math.cos(normalizedPos * Math.PI + timeSec * 1.5);
+      return lerpColor(primaryRgb, secondaryRgb, curtainT);
+    }
+
+    case 'TempSync': {
+      const cpuTemp = params.cpuTempCelsius ?? 52;
+      const gpuTemp = params.gpuTempCelsius ?? 61;
+      const targetTemp = portId <= 5 ? cpuTemp : gpuTemp;
+      const thermalBase = temperatureToThermalColor(targetTemp);
+      const ripple = 0.8 + 0.2 * Math.sin(normalizedPos * Math.PI * 2 - timeSec * 2.5);
+      return scaleColor(thermalBase, ripple);
+    }
+  }
+}
+
 /**
  * Computes per-LED colors for all 10 ports at a given animation timestamp.
  * Supports Sync (all follow global effect), Async (independent phase/override per port),
@@ -147,10 +380,17 @@ export function renderAllPortsFrame(
   const speedFactor = Math.max(0.15, params.speed / 25);
   const timeSec = (params.timestampMs / 1000) * speedFactor;
 
-  // Calculate total merged LED length for ports in 'Merge' mode
   const mergePorts = ports.filter((p) => p.enabled && p.routingMode === 'Merge');
   const totalMergedLeds = mergePorts.reduce((acc, p) => acc + p.ledCount, 0) || 1;
   let mergedOffset = 0;
+
+  const sharedSeqPorts = ports.filter((p) => p.enabled && p.routingMode !== 'Async');
+  const totalSharedFans =
+    sharedSeqPorts.reduce(
+      (acc, p) => acc + Math.max(1, Math.ceil(Math.max(1, p.ledCount) / 16)),
+      0
+    ) || 1;
+  let sharedFanOffset = 0;
 
   for (const port of ports) {
     const count = Math.max(1, port.ledCount);
@@ -167,104 +407,45 @@ export function renderAllPortsFrame(
     const baseColor =
       port.routingMode === 'Async' ? hexToRgb(port.customColor) : primaryRgb;
 
-    const portPhaseShift = port.routingMode === 'Async' ? port.portId * 0.65 : 0;
+    const isAsync = port.routingMode === 'Async';
+    const portPhaseShift = isAsync ? port.portId * 0.65 : 0;
+    const fansInPort = Math.max(1, Math.ceil(count / 16));
     const leds: RGBColor[] = [];
 
     for (let i = 0; i < count; i++) {
-      const normalizedPos =
-        port.routingMode === 'Merge'
-          ? (mergedOffset + i) / totalMergedLeds
-          : i / count;
+      const isMerged = port.routingMode === 'Merge';
+      const normalizedPos = isMerged
+        ? (mergedOffset + i) / totalMergedLeds
+        : i / count;
 
-      let pixel: RGBColor = baseColor;
-
-      switch (activeEffect) {
-        case 'Static': {
-          pixel = baseColor;
-          break;
-        }
-        case 'Rainbow': {
-          const hue = (normalizedPos * 360 + timeSec * 120 + portPhaseShift * 60) % 360;
-          pixel = hslToRgb(hue, 95, 55);
-          break;
-        }
-        case 'Wave': {
-          const wave =
-            0.5 +
-            0.5 * Math.sin(normalizedPos * Math.PI * 2 * 1.5 - timeSec * 3.2 + portPhaseShift);
-          pixel = lerpColor(baseColor, secondaryRgb, wave);
-          break;
-        }
-        case 'Breathing': {
-          const pulse = 0.12 + 0.88 * (0.5 + 0.5 * Math.sin(timeSec * 2.4 + portPhaseShift));
-          pixel = {
-            r: Math.round(baseColor.r * pulse),
-            g: Math.round(baseColor.g * pulse),
-            b: Math.round(baseColor.b * pulse),
-          };
-          break;
-        }
-        case 'MusicSync': {
-          const audio = params.audioLevels ?? {
-            bass: 0.5 + 0.45 * Math.abs(Math.sin(timeSec * 4.2)),
-            mid: 0.4 + 0.4 * Math.abs(Math.cos(timeSec * 3.1)),
-            treble: 0.3 + 0.5 * Math.abs(Math.sin(timeSec * 6.5)),
-          };
-          // VU meter bar mapping across LED ring
-          const energy =
-            normalizedPos < 0.4
-              ? audio.bass
-              : normalizedPos < 0.75
-              ? audio.mid
-              : audio.treble;
-          const threshold = (i % 16) / 16;
-          if (energy >= threshold) {
-            pixel = lerpColor(baseColor, secondaryRgb, normalizedPos);
-          } else {
-            pixel = {
-              r: Math.round(baseColor.r * 0.12),
-              g: Math.round(baseColor.g * 0.12),
-              b: Math.round(baseColor.b * 0.12),
-            };
-          }
-          break;
-        }
-        case 'ScreenSync': {
-          const zones = params.screenZoneColors;
-          if (zones && zones.length > 0) {
-            const zoneIndex = Math.min(
-              zones.length - 1,
-              Math.floor(normalizedPos * zones.length)
-            );
-            pixel = zones[zoneIndex];
-          } else {
-            // Ambient curtain fallback sweep
-            const curtainT = 0.5 + 0.5 * Math.cos(normalizedPos * Math.PI + timeSec * 1.5);
-            pixel = lerpColor(primaryRgb, secondaryRgb, curtainT);
-          }
-          break;
-        }
-        case 'TempSync': {
-          const cpuTemp = params.cpuTempCelsius ?? 52;
-          const gpuTemp = params.gpuTempCelsius ?? 61;
-          // Port 1..5 reflect CPU thermal zone, Port 6..10 reflect GPU thermal zone
-          const targetTemp = port.portId <= 5 ? cpuTemp : gpuTemp;
-          const thermalBase = temperatureToThermalColor(targetTemp);
-          const ripple = 0.8 + 0.2 * Math.sin(normalizedPos * Math.PI * 2 - timeSec * 2.5);
-          pixel = {
-            r: Math.round(thermalBase.r * ripple),
-            g: Math.round(thermalBase.g * ripple),
-            b: Math.round(thermalBase.b * ripple),
-          };
-          break;
-        }
-      }
-
-      leds.push(pixel);
+      leds.push(
+        renderEffectPixel({
+          effect: activeEffect,
+          portId: port.portId,
+          portLedCount: count,
+          ledIndex: i,
+          globalLedIndex: isMerged ? mergedOffset + i : i,
+          isMerged,
+          fanIndex: isAsync
+            ? Math.floor(i / 16)
+            : sharedFanOffset + Math.floor(i / 16),
+          totalSequentialFans: isAsync ? fansInPort : totalSharedFans,
+          normalizedPos,
+          timeSec,
+          portPhaseShift,
+          baseColor,
+          primaryRgb,
+          secondaryRgb,
+          params,
+        })
+      );
     }
 
     if (port.routingMode === 'Merge') {
       mergedOffset += count;
+    }
+    if (!isAsync) {
+      sharedFanOffset += fansInPort;
     }
 
     result[port.portId] = leds;

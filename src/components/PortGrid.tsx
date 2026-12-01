@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  ALL_EFFECT_TYPES,
   EffectType,
   FanModelPreset,
   FAN_MODEL_LED_COUNTS,
@@ -28,15 +29,7 @@ const FAN_MODELS: FanModelPreset[] = [
 
 const ROUTING_MODES: PortRoutingMode[] = ['Sync', 'Async', 'Merge'];
 
-const EFFECT_OPTIONS: EffectType[] = [
-  'Static',
-  'Rainbow',
-  'Wave',
-  'Breathing',
-  'MusicSync',
-  'ScreenSync',
-  'TempSync',
-];
+const EFFECT_OPTIONS = ALL_EFFECT_TYPES;
 
 export const PortGrid: React.FC<PortGridProps> = ({
   ports,
@@ -48,6 +41,7 @@ export const PortGrid: React.FC<PortGridProps> = ({
   onSetAllEnabled,
 }) => {
   const [filterMode, setFilterMode] = useState<'ALL' | 'ENABLED' | PortRoutingMode>('ALL');
+  const [ledDrafts, setLedDrafts] = useState<Record<number, string>>({});
 
   const filteredPorts = ports.filter((p) => {
     if (filterMode === 'ALL') return true;
@@ -287,6 +281,11 @@ export const PortGrid: React.FC<PortGridProps> = ({
                       value={port.model}
                       onChange={(e) => {
                         const model = e.target.value as FanModelPreset;
+                        setLedDrafts((prev) => {
+                          const next = { ...prev };
+                          delete next[port.portId];
+                          return next;
+                        });
                         onUpdatePort(port.portId, {
                           model,
                           ledCount: FAN_MODEL_LED_COUNTS[model],
@@ -306,19 +305,29 @@ export const PortGrid: React.FC<PortGridProps> = ({
                     <input
                       type="number"
                       aria-label={`Số lượng LED ${portLabel}`}
-                      min={1}
+                      min={0}
                       max={120}
-                      value={port.ledCount}
+                      value={ledDrafts[port.portId] ?? String(port.ledCount)}
                       onChange={(e) => {
-                        const val = Math.max(
-                          1,
-                          Math.min(120, parseInt(e.target.value, 10) || 1)
-                        );
+                        const raw = e.target.value;
+                        setLedDrafts((prev) => ({ ...prev, [port.portId]: raw }));
+                        if (raw === '') return;
+                        const parsed = parseInt(raw, 10);
+                        if (Number.isNaN(parsed)) return;
+                        const val = Math.max(0, Math.min(120, parsed));
                         onUpdatePort(port.portId, {
                           ledCount: val,
+                          enabled: val > 0 ? port.enabled : false,
                           model: 'Custom',
                         });
                       }}
+                      onBlur={() =>
+                        setLedDrafts((prev) => {
+                          const next = { ...prev };
+                          delete next[port.portId];
+                          return next;
+                        })
+                      }
                       className="w-16 px-2 py-1 text-right font-mono tabular-nums bg-slate-950 border border-slate-800 rounded text-slate-200 text-xs focus:outline-none focus:border-amber-400"
                     />
                   </td>
@@ -361,15 +370,25 @@ export const PortGrid: React.FC<PortGridProps> = ({
                       />
                       <select
                         aria-label={`Hiệu ứng riêng ${portLabel}`}
-                        value={port.effectOverride || 'Static'}
-                        onChange={(e) =>
+                        value={
+                          port.routingMode === 'Async'
+                            ? port.effectOverride || 'Static'
+                            : port.effectOverride ?? ''
+                        }
+                        onChange={(e) => {
+                          if (!e.target.value) return;
                           onUpdatePort(port.portId, {
                             effectOverride: e.target.value as EffectType,
                             routingMode: 'Async',
-                          })
-                        }
+                          });
+                        }}
                         className="px-2 py-1 bg-slate-950 border border-slate-800 rounded text-slate-300 text-xs focus:outline-none focus:border-amber-400"
                       >
+                        {port.routingMode !== 'Async' && !port.effectOverride && (
+                          <option value="" disabled>
+                            Theo Global
+                          </option>
+                        )}
                         {EFFECT_OPTIONS.map((ef) => (
                           <option key={ef} value={ef}>
                             {ef}
