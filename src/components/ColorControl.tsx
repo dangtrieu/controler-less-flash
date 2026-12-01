@@ -89,10 +89,10 @@ export const ColorControl: React.FC<ColorControlProps> = ({
   return (
     <section
       aria-labelledby="color-power-heading"
-      className="w-full border border-slate-800 bg-slate-900/70 rounded-xl p-5 flex flex-col justify-between gap-5"
+      className="w-full border border-slate-800 bg-slate-900/70 rounded-xl p-5 flex flex-col gap-5"
     >
-      <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-slate-800/80 pb-3.5">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3.5">
+        <div className="min-w-0">
           <h2
             id="color-power-heading"
             className="text-base font-semibold text-slate-100 font-display"
@@ -115,7 +115,7 @@ export const ColorControl: React.FC<ColorControlProps> = ({
 
       {/* Color Pickers & Channel Order */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-        <div className="flex flex-col gap-3">
+        <div className="flex flex-col gap-3 min-w-0">
           <div className="flex items-center justify-between text-xs text-slate-300">
             <label htmlFor="primary-hex-input" className="font-medium">
               Màu chủ đạo (HEX / RGB)
@@ -225,10 +225,10 @@ export const ColorControl: React.FC<ColorControlProps> = ({
         </div>
 
         {/* Wire Channel Order (GRB vs RGB) & 20W Brightness Limiter */}
-        <div className="flex flex-col justify-between gap-4 border-t md:border-t-0 md:border-l border-slate-800/80 pt-4 md:pt-0 md:pl-5">
-          <div>
-            <div className="flex items-center justify-between gap-2 mb-2">
-              <span className="text-xs font-medium text-slate-300 whitespace-nowrap">
+        <div className="flex flex-col justify-between gap-4 min-w-0 border-t md:border-t-0 md:border-l border-slate-800/80 pt-4 md:pt-0 md:pl-5">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-1.5 mb-2">
+              <span className="text-xs font-medium text-slate-300">
                 Thứ tự kênh byte (WS2812B)
               </span>
               <span className="text-xs font-mono text-slate-400 whitespace-nowrap">
@@ -236,22 +236,24 @@ export const ColorControl: React.FC<ColorControlProps> = ({
               </span>
             </div>
 
-            <div className="flex items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg">
+            <div className="grid grid-cols-2 gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg">
               <button
                 type="button"
+                title="Chuẩn GRB (Jonsbo WS2812B)"
                 onClick={() => onChangeChannelOrder('GRB')}
-                className={`flex-1 py-1.5 px-3 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`py-1.5 px-2 text-xs font-semibold rounded-md transition-colors truncate cursor-pointer ${
                   channelOrder === 'GRB'
                     ? 'bg-amber-500 text-slate-950'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                Chuẩn GRB (Jonsbo WS2812B)
+                Chuẩn GRB (WS2812B)
               </button>
               <button
                 type="button"
+                title="Chuẩn RGB (Direct 0x88)"
                 onClick={() => onChangeChannelOrder('RGB')}
-                className={`flex-1 py-1.5 px-3 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`py-1.5 px-2 text-xs font-semibold rounded-md transition-colors truncate cursor-pointer ${
                   channelOrder === 'RGB'
                     ? 'bg-amber-500 text-slate-950'
                     : 'text-slate-400 hover:text-slate-200'
@@ -263,12 +265,12 @@ export const ColorControl: React.FC<ColorControlProps> = ({
           </div>
 
           {/* Safe Brightness Slider (5% - 70% Cap with Unlock to 100%) */}
-          <div className="flex flex-col gap-2">
-            <div className="flex items-center justify-between">
+          <div className="flex flex-col gap-2 min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <label htmlFor="brightness-cap-slider" className="text-xs font-medium text-slate-300">
-                Giới hạn Độ sáng An toàn ({unlockFullPower ? 'Mở khóa 100%' : 'Khóa trần 70%'})
+                Độ sáng ({unlockFullPower ? 'Mở khóa 100%' : 'Trần an toàn 70%'})
               </label>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 shrink-0">
                 <span className="text-sm font-mono font-bold text-amber-400 tabular-nums">
                   {brightnessPercent}%
                 </span>
@@ -306,10 +308,10 @@ export const ColorControl: React.FC<ColorControlProps> = ({
               className="w-full accent-amber-500 cursor-pointer"
             />
 
-            <div className="flex items-center justify-between text-xs text-slate-400 font-mono tabular-nums">
-              <span>Min: 5%</span>
-              <span>Mặc định an toàn: 70% (0.70)</span>
-              <span>Max: 100% (20W)</span>
+            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400 font-mono tabular-nums">
+              <span className="whitespace-nowrap">Min 5%</span>
+              <span className="whitespace-nowrap">An toàn: 70%</span>
+              <span className="whitespace-nowrap">Max 100% (20W)</span>
             </div>
           </div>
         </div>

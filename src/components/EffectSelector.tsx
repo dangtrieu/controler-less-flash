@@ -163,7 +163,7 @@ export const EffectSelector: React.FC<EffectSelectorProps> = ({
       </div>
 
       {/* Effect Selection Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
         {EFFECTS_CATALOG.map((item) => {
           const isSelected = activeEffect === item.id;
           return (
@@ -171,23 +171,23 @@ export const EffectSelector: React.FC<EffectSelectorProps> = ({
               key={item.id}
               type="button"
               onClick={() => onSelectEffect(item.id)}
-              className={`text-left p-3.5 rounded-lg border transition-colors flex flex-col justify-between gap-2 cursor-pointer ${
+              className={`text-left p-3 rounded-lg border transition-colors flex flex-col justify-between gap-1.5 cursor-pointer ${
                 isSelected
                   ? 'border-amber-400 bg-slate-800/90 text-slate-100'
                   : 'border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-700 hover:bg-slate-900'
               }`}
             >
               <div>
-                <div className="text-xs text-slate-400">
+                <div className="text-[11px] text-slate-400 truncate">
                   <span>{item.category}</span>
                   <span aria-hidden="true"> · </span>
                   <span className="font-mono">{item.id}</span>
                 </div>
-                <div className="text-sm font-semibold text-slate-100 mt-0.5 font-display">
+                <div className="text-sm font-semibold text-slate-100 mt-0.5 font-display truncate">
                   {item.name}
                 </div>
               </div>
-              <p className="text-xs text-slate-400 leading-relaxed">{item.description}</p>
+              <p className="text-xs text-slate-400 leading-snug line-clamp-2">{item.description}</p>
             </button>
           );
         })}

@@ -29,7 +29,7 @@ import {
   UmbraTopologyRecord,
 } from './asiahorseProtocol';
 
-export type ConnectionMode = 'disconnected' | 'webhid' | 'virtual';
+export type ConnectionMode = 'disconnected' | 'webhid' | 'native-bridge' | 'virtual';
 
 export interface HidConnectionInfo {
   mode: ConnectionMode;
@@ -122,6 +122,8 @@ export class WebHidManager {
   private lastReplyHex: string | null = null;
   private replyWaiters: Array<(bytes: Uint8Array) => void> = [];
   private boundInputListener: ((event: WebHIDInputReportEvent) => void) | null = null;
+  private hadHardwareSession = false;
+  private lastRecoveryAt = 0;
 
   public isWebHidSupported(): boolean {
     return typeof navigator !== 'undefined' && 'hid' in navigator;
@@ -283,6 +285,7 @@ export class WebHidManager {
     this.device = device;
     this.reportId = this.detectOutputReportId(device);
     this.mode = 'webhid';
+    this.hadHardwareSession = true;
     this.lastError = null;
     this.attachInputListener(device);
 
@@ -356,11 +359,11 @@ export class WebHidManager {
   }
 
   /**
-   * Registers a WebHID physical disconnect listener so unplugging the USB hub
-   * cleanly reverts to Virtual CH55x mode instead of throwing repeated send errors.
+   * Registers WebHID connect & disconnect listeners so unplugging or OS Sleep/Wake
+   * cleanly recovers or reverts to Virtual mode without manual page reload.
    */
-  public attachDisconnectListener(
-    onDisconnect: (info: HidConnectionInfo) => void
+  public attachConnectionListeners(
+    onChange: (info: HidConnectionInfo) => void
   ): () => void {
     const nav = typeof navigator !== 'undefined' ? (navigator as NavigatorWithHID) : null;
     if (!nav?.hid?.addEventListener) {
@@ -376,15 +379,78 @@ export class WebHidManager {
         this.softwareControlEnabled = false;
         this.mode = 'virtual';
         this.lastError =
-          'Thiết bị USB HID (CH55x) đã ngắt kết nối. Đã chuyển về chế độ Mô phỏng Virtual CH55x.';
-        onDisconnect(this.getStatus());
+          'Thiết bị USB HID (CH55x) tạm ngắt kết nối (có thể do Sleep). Đang chuyển sang Virtual và tự kết nối lại khi sẵn sàng.';
+        onChange(this.getStatus());
       }
     };
 
+    const handleConnect = (event: { device: WebHIDDevice }) => {
+      const d = event.device;
+      const isMatchingHub =
+        d.vendorId === ASIAHORSE_VID &&
+        (ASIAHORSE_SUPPORTED_PIDS as readonly number[]).includes(d.productId);
+      if (!isMatchingHub || !this.hadHardwareSession) return;
+
+      const hasVendorCol = d.collections?.some(
+        (c) => c.usagePage === 0xff00 && c.outputReports?.length
+      );
+      if (!hasVendorCol && this.device && this.device.opened) return;
+
+      void (async () => {
+        try {
+          if (!d.opened) {
+            await d.open();
+          }
+          await this.initializeConnectedHub(d);
+          onChange(this.getStatus());
+        } catch {
+          // Will retry on next wake recovery pass
+        }
+      })();
+    };
+
     nav.hid.addEventListener('disconnect', handleDisconnect);
+    nav.hid.addEventListener('connect', handleConnect);
     return () => {
       nav.hid?.removeEventListener?.('disconnect', handleDisconnect);
+      nav.hid?.removeEventListener?.('connect', handleConnect);
     };
+  }
+
+  /**
+   * Recovers WebHID connection & re-arms 0xFD 0x01 software control after OS Sleep/Wake
+   * or transient USB power drop. Rate-limited so it never floods the bus.
+   */
+  public async recoverAfterWake(): Promise<HidConnectionInfo> {
+    const now = Date.now();
+    if (now - this.lastRecoveryAt < 1500) {
+      return this.getStatus();
+    }
+    this.lastRecoveryAt = now;
+
+    if (!this.hadHardwareSession) {
+      return this.getStatus();
+    }
+
+    try {
+      if (this.mode === 'webhid' && this.device) {
+        if (!this.device.opened) {
+          await this.device.open();
+          await this.initializeConnectedHub(this.device);
+          return this.getStatus();
+        }
+        const ok = await this.enableSoftwareControl();
+        if (ok) {
+          this.lastError = null;
+          return this.getStatus();
+        }
+      }
+    } catch {
+      // Fall through to full paired-device reopen
+    }
+
+    await this.tryReconnectPairedHub();
+    return this.getStatus();
   }
 
   /**
@@ -487,6 +553,7 @@ export class WebHidManager {
   }
 
   public async disconnect(): Promise<HidConnectionInfo> {
+    this.hadHardwareSession = false;
     this.detachInputListener();
     if (this.device && this.device.opened) {
       try {

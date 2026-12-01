@@ -32,6 +32,7 @@ import {
   AudioScreenSyncController,
   AudioSpectrumData,
 } from './engine/audioScreenSync';
+import { startBackgroundFrameTicker } from './engine/frameTicker';
 import { HeaderStatus } from './components/HeaderStatus';
 import { ColorControl } from './components/ColorControl';
 import { EffectSelector } from './components/EffectSelector';
@@ -51,6 +52,18 @@ interface PersistedStudioConfig {
   activeEffect: EffectType;
   speed: number;
   adapterConfig?: Ch55xHeaderAdapterConfig;
+  keepAliveOnSleep?: boolean;
+}
+
+interface NativeBridgeStatus {
+  available: boolean;
+  connected: boolean;
+  productId: number;
+  firmwareVersion: string | null;
+  modelCode: number | null;
+  detectedTopology: UmbraTopologyRecord[] | null;
+  packetsSent: number;
+  lastError: string | null;
 }
 
 function loadSavedStudioConfig(): Partial<PersistedStudioConfig> | null {
@@ -78,6 +91,8 @@ export default function App() {
   const [connectionInfo, setConnectionInfo] = useState<HidConnectionInfo>(() =>
     hidManagerRef.current.getStatus()
   );
+  const [bridgeStatus, setBridgeStatus] = useState<NativeBridgeStatus | null>(null);
+  const bridgeTopologyAppliedRef = useRef<boolean>(false);
 
   const [ports, setPorts] = useState<PortConfig[]>(() =>
     savedConfig?.ports && savedConfig.ports.length === 10
@@ -121,6 +136,10 @@ export default function App() {
   const [liveScreenActive, setLiveScreenActive] = useState<boolean>(false);
 
   const [timestampMs, setTimestampMs] = useState<number>(0);
+  const [keepAliveOnSleep, setKeepAliveOnSleep] = useState<boolean>(
+    () => savedConfig?.keepAliveOnSleep ?? true
+  );
+  const [backgroundWorkerActive, setBackgroundWorkerActive] = useState<boolean>(false);
   const [audioData, setAudioData] = useState<AudioSpectrumData>(() =>
     syncControllerRef.current.sampleAudioSpectrum(0, 124)
   );
@@ -140,6 +159,7 @@ export default function App() {
         activeEffect,
         speed,
         adapterConfig,
+        keepAliveOnSleep,
       };
       window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(toSave));
     } catch {
@@ -154,33 +174,10 @@ export default function App() {
     activeEffect,
     speed,
     adapterConfig,
+    keepAliveOnSleep,
   ]);
 
-  // Real-time 30/60 FPS rendering loop
-  useEffect(() => {
-    if (!engineRunning || panicBlackoutActive) return;
-
-    const intervalMs = Math.round(1000 / fpsTarget);
-    const startOrigin = performance.now();
-
-    const timer = window.setInterval(() => {
-      const elapsed = performance.now() - startOrigin;
-      setTimestampMs(elapsed);
-
-      const sampledAudio = syncControllerRef.current.sampleAudioSpectrum(
-        elapsed,
-        bpm
-      );
-      setAudioData(sampledAudio);
-
-      const sampledZones = syncControllerRef.current.sampleScreenZones(elapsed);
-      setScreenZones(sampledZones);
-    }, intervalMs);
-
-    return () => window.clearInterval(timer);
-  }, [engineRunning, panicBlackoutActive, fpsTarget, bpm]);
-
-  // Compute all 10 port LED frames
+  // Compute all 10 port LED frames for UI preview
   const portFrames = useMemo(() => {
     if (panicBlackoutActive) {
       const blackedOut: Record<number, RGBColor[]> = {};
@@ -289,18 +286,165 @@ export default function App() {
     );
   };
 
-  // Attempt to reconnect previously authorized WebHID USBFAN hub on startup & clean up listeners/media on unmount
-  useEffect(() => {
-    hidManagerRef.current.tryReconnectPairedHub().then((status) => {
-      setConnectionInfo({ ...status });
-      applyHubTopology(status.detectedTopology);
-    });
+  // Keep latest engine config accessible to the background Web Worker streaming loop
+  const engineStateRef = useRef({
+    ports,
+    activeEffect,
+    primaryColorHex,
+    secondaryColorHex,
+    speed,
+    brightnessPercent,
+    unlockFullPower,
+    channelOrder,
+    adapterConfig,
+    bpm,
+    cpuTemp,
+    gpuTemp,
+    keepAliveOnSleep,
+  });
+  engineStateRef.current = {
+    ports,
+    activeEffect,
+    primaryColorHex,
+    secondaryColorHex,
+    speed,
+    brightnessPercent,
+    unlockFullPower,
+    channelOrder,
+    adapterConfig,
+    bpm,
+    cpuTemp,
+    gpuTemp,
+    keepAliveOnSleep,
+  };
 
-    const detachDisconnect = hidManagerRef.current.attachDisconnectListener(
-      (status) => {
+  const effectiveConnectionInfo: HidConnectionInfo = useMemo(() => {
+    if (bridgeStatus?.available && bridgeStatus.connected) {
+      return {
+        mode: 'native-bridge',
+        vendorId: ASIAHORSE_VID,
+        productId: bridgeStatus.productId || ASIAHORSE_PID,
+        productName: 'ROBOBLOQ ARGB2 (Native OS HID Bridge)',
+        reportId: adapterConfig.reportId,
+        interfaceInfo: `Native HID Bridge · HID\\VID_1A86&PID_${(bridgeStatus.productId || ASIAHORSE_PID)
+          .toString(16)
+          .toUpperCase()}${
+          bridgeStatus.firmwareVersion ? ` · FW ${bridgeStatus.firmwareVersion}` : ''
+        }`,
+        exclusiveLockVerified: true,
+        packetsSent: bridgeStatus.packetsSent,
+        lastError: bridgeStatus.lastError,
+        webHidSupported: connectionInfo.webHidSupported,
+        firmwareVersion: bridgeStatus.firmwareVersion,
+        modelCode: bridgeStatus.modelCode,
+        softwareControlEnabled: true,
+        detectedTopology: bridgeStatus.detectedTopology,
+        lastReplyHex: connectionInfo.lastReplyHex,
+      };
+    }
+    return connectionInfo;
+  }, [bridgeStatus, connectionInfo, adapterConfig.reportId]);
+
+  const sendBridgeState = (visibleOverride?: boolean) => {
+    const s = engineStateRef.current;
+    const isTabVisible =
+      visibleOverride ??
+      (typeof document === 'undefined' || document.visibilityState === 'visible');
+    void fetch('/api/hid/state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ports: s.ports,
+        activeEffect: s.activeEffect,
+        primaryColorHex: s.primaryColorHex,
+        secondaryColorHex: s.secondaryColorHex,
+        speed: s.speed,
+        brightnessPercent: s.brightnessPercent,
+        unlockFullPower: s.unlockFullPower,
+        channelOrder: s.channelOrder,
+        fpsTarget,
+        engineRunning,
+        panicBlackoutActive,
+        keepAliveOnSleep: s.keepAliveOnSleep,
+        isTabVisible,
+        bpm: s.bpm,
+        cpuTemp: s.cpuTemp,
+        gpuTemp: s.gpuTemp,
+        reportId: s.adapterConfig.reportId,
+      }),
+    }).catch(() => {});
+  };
+
+  // Connect to local Native OS HID Bridge (immune to browser tab/game throttling) with WebHID fallback
+  useEffect(() => {
+    let es: EventSource | null = null;
+    let disposed = false;
+
+    try {
+      es = new EventSource('/api/hid/events');
+      es.onmessage = (event) => {
+        if (disposed) return;
+        try {
+          const payload = JSON.parse(event.data) as NativeBridgeStatus;
+          setBridgeStatus(payload);
+          if (payload.connected) {
+            void hidManagerRef.current.disconnect();
+            if (!bridgeTopologyAppliedRef.current && payload.detectedTopology) {
+              bridgeTopologyAppliedRef.current = true;
+              applyHubTopology(payload.detectedTopology);
+            }
+          }
+        } catch {
+          // Ignore malformed SSE event
+        }
+      };
+      es.onerror = () => {
+        if (disposed) return;
+        es?.close();
+        es = null;
+        setBridgeStatus(null);
+        void hidManagerRef.current.tryReconnectPairedHub().then((status) => {
+          setConnectionInfo({ ...status });
+          applyHubTopology(status.detectedTopology);
+        });
+      };
+    } catch {
+      void hidManagerRef.current.tryReconnectPairedHub().then((status) => {
         setConnectionInfo({ ...status });
+        applyHubTopology(status.detectedTopology);
+      });
+    }
+
+    const detachListeners = hidManagerRef.current.attachConnectionListeners(
+      (status) => {
+        if (!engineStateRef.current.keepAliveOnSleep && status.mode === 'webhid') {
+          return;
+        }
+        setConnectionInfo({ ...status });
+        applyHubTopology(status.detectedTopology);
       }
     );
+
+    const handleVisibilityOrFocus = () => {
+      const visible = document.visibilityState === 'visible';
+      sendBridgeState(visible);
+      if (visible && engineStateRef.current.keepAliveOnSleep) {
+        void hidManagerRef.current.recoverAfterWake().then((status) => {
+          setConnectionInfo({ ...status });
+        });
+      }
+    };
+
+    const handlePageUnload = () => {
+      if (typeof navigator !== 'undefined' && navigator.sendBeacon) {
+        navigator.sendBeacon('/api/hid/stop', '{}');
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    window.addEventListener('beforeunload', handlePageUnload);
+    window.addEventListener('pagehide', handlePageUnload);
 
     syncControllerRef.current.setOnScreenEnded(() => {
       setLiveScreenActive(false);
@@ -308,46 +452,152 @@ export default function App() {
     });
 
     return () => {
-      detachDisconnect();
+      disposed = true;
+      es?.close();
+      detachListeners();
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      window.removeEventListener('beforeunload', handlePageUnload);
+      window.removeEventListener('pagehide', handlePageUnload);
       syncControllerRef.current.setOnScreenEnded(null);
       syncControllerRef.current.stopLiveAudio();
       syncControllerRef.current.stopLiveScreenCapture();
     };
   }, []);
 
-  // Keep latest frame state accessible to the real-time HID streaming interval
-  const streamStateRef = useRef({
-    ports,
-    portFrames,
-    adapterConfig,
-    channelOrder,
-    brightnessPercent,
-    unlockFullPower,
-  });
-  streamStateRef.current = {
-    ports,
-    portFrames,
-    adapterConfig,
-    channelOrder,
-    brightnessPercent,
-    unlockFullPower,
-  };
-
-  // Real-time 30/60 FPS USB HID streaming loop using verified 0x88 Direct RGB protocol
+  // Push config updates immediately to Native OS HID Bridge whenever user changes any setting
   useEffect(() => {
-    if (!engineRunning || panicBlackoutActive) return;
+    if (!bridgeStatus?.available) return;
+    sendBridgeState();
+  }, [
+    bridgeStatus?.available,
+    ports,
+    activeEffect,
+    primaryColorHex,
+    secondaryColorHex,
+    speed,
+    brightnessPercent,
+    unlockFullPower,
+    channelOrder,
+    fpsTarget,
+    engineRunning,
+    panicBlackoutActive,
+    keepAliveOnSleep,
+    bpm,
+    cpuTemp,
+    gpuTemp,
+    adapterConfig.reportId,
+  ]);
+
+  // Hold a Web Lock while streaming & keepAliveOnSleep is ON so Chromium does not freeze or discard this tab
+  useEffect(() => {
+    if (!engineRunning || panicBlackoutActive || !keepAliveOnSleep) return;
+    if (typeof navigator === 'undefined' || !navigator.locks?.request) return;
+
+    let releaseLock: (() => void) | null = null;
+    let released = false;
+
+    void navigator.locks
+      .request('rgb-sync-studio-background-keepalive', () => {
+        return new Promise<void>((resolve) => {
+          if (released) {
+            resolve();
+          } else {
+            releaseLock = resolve;
+          }
+        });
+      })
+      .catch(() => {
+        // Ignore lock errors on restricted contexts
+      });
+
+    return () => {
+      released = true;
+      releaseLock?.();
+    };
+  }, [engineRunning, panicBlackoutActive, keepAliveOnSleep]);
+
+  // Background-resilient 30/60 FPS Web Worker loop: streams 0x88 packets even when tab is hidden / gaming (if keepAliveOnSleep is ON)
+  useEffect(() => {
+    if (!engineRunning || panicBlackoutActive) {
+      setBackgroundWorkerActive(false);
+      return;
+    }
 
     const baseIntervalMs = Math.round(1000 / fpsTarget);
     let cancelled = false;
     let inFlight = false;
     let lastStreamAt = 0;
+    let lastStatusSyncAt = 0;
 
-    const streamTick = async () => {
-      if (cancelled || inFlight) return;
-      const snapshot = streamStateRef.current;
+    const ticker = startBackgroundFrameTicker(fpsTarget, ({ elapsedMs, wokeFromSleep }) => {
+      if (cancelled) return;
+
+      const snapshot = engineStateRef.current;
+      const isVisible =
+        typeof document === 'undefined' || document.visibilityState === 'visible';
+      if (!isVisible && !snapshot.keepAliveOnSleep) {
+        return;
+      }
+
+      const sampledAudio = syncControllerRef.current.sampleAudioSpectrum(
+        elapsedMs,
+        snapshot.bpm
+      );
+      const sampledZones = syncControllerRef.current.sampleScreenZones(elapsedMs);
+
+      if (isVisible) {
+        setTimestampMs(elapsedMs);
+        setAudioData(sampledAudio);
+        setScreenZones(sampledZones);
+      }
+
+      if (bridgeStatus?.available && bridgeStatus.connected) {
+        if (isVisible && (liveAudioActive || liveScreenActive)) {
+          const nowSync = performance.now();
+          if (nowSync - lastStreamAt >= 45) {
+            lastStreamAt = nowSync;
+            void fetch('/api/hid/state', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                audioLevels: {
+                  bass: sampledAudio.bass,
+                  mid: sampledAudio.mid,
+                  treble: sampledAudio.treble,
+                },
+                screenZoneColors: sampledZones,
+              }),
+            }).catch(() => {});
+          }
+        }
+        return;
+      }
+
+      if (inFlight) return;
+
+      const computedFrames = renderAllPortsFrame(snapshot.ports, {
+        effect: snapshot.activeEffect,
+        primaryColorHex: snapshot.primaryColorHex,
+        secondaryColorHex: snapshot.secondaryColorHex,
+        speed: snapshot.speed,
+        brightnessPercent: snapshot.brightnessPercent,
+        unlockFullPower: snapshot.unlockFullPower,
+        channelOrder: snapshot.channelOrder,
+        timestampMs: elapsedMs,
+        audioLevels: {
+          bass: sampledAudio.bass,
+          mid: sampledAudio.mid,
+          treble: sampledAudio.treble,
+        },
+        screenZoneColors: sampledZones,
+        cpuTempCelsius: snapshot.cpuTemp,
+        gpuTempCelsius: snapshot.gpuTemp,
+      });
+
       const packets = buildUmbraDirectRgbPackets({
         ports: snapshot.ports,
-        portFrames: snapshot.portFrames,
+        portFrames: computedFrames,
         channelOrder: snapshot.channelOrder,
         brightnessPercent: snapshot.brightnessPercent,
         unlockFullPower: snapshot.unlockFullPower,
@@ -360,51 +610,116 @@ export default function App() {
           ? Math.ceil((packets.length * 1000) / UMBRA_TARGET_WRITES_PER_SEC)
           : baseIntervalMs;
       const now = performance.now();
-      if (now - lastStreamAt < Math.max(baseIntervalMs, minHardwareIntervalMs) - 2) {
+      if (!wokeFromSleep && now - lastStreamAt < Math.max(baseIntervalMs, minHardwareIntervalMs) - 2) {
         return;
       }
 
       inFlight = true;
       lastStreamAt = now;
-      try {
-        await hidManagerRef.current.sendFramePackets(packets);
-        if (!cancelled) {
-          setConnectionInfo({ ...hidManagerRef.current.getStatus() });
+      void (async () => {
+        try {
+          if (wokeFromSleep && snapshot.keepAliveOnSleep) {
+            await hidManagerRef.current.recoverAfterWake();
+          }
+          const ok = await hidManagerRef.current.sendFramePackets(packets);
+          if (!ok && snapshot.keepAliveOnSleep && hidManagerRef.current.getStatus().mode === 'webhid') {
+            await hidManagerRef.current.recoverAfterWake();
+          }
+          const syncInterval = isVisible ? 100 : 1000;
+          if (!cancelled && now - lastStatusSyncAt >= syncInterval) {
+            lastStatusSyncAt = now;
+            setConnectionInfo({ ...hidManagerRef.current.getStatus() });
+          }
+        } finally {
+          inFlight = false;
         }
-      } finally {
-        inFlight = false;
-      }
-    };
+      })();
+    });
 
-    const timer = window.setInterval(() => {
-      void streamTick();
-    }, baseIntervalMs);
+    setBackgroundWorkerActive(keepAliveOnSleep && ticker.isUsingWorker());
 
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      ticker.stop();
+      setBackgroundWorkerActive(false);
     };
-  }, [engineRunning, panicBlackoutActive, fpsTarget]);
+  }, [
+    engineRunning,
+    panicBlackoutActive,
+    fpsTarget,
+    keepAliveOnSleep,
+    bridgeStatus?.available,
+    bridgeStatus?.connected,
+    liveAudioActive,
+    liveScreenActive,
+  ]);
 
-  // Handler: Request WebHID Device (VID 0x1A86, PID 0xFE04 / 0xFE05)
+  const callBridgeAction = async (
+    action: string,
+    extra: Record<string, unknown> = {}
+  ): Promise<NativeBridgeStatus | null> => {
+    try {
+      const res = await fetch('/api/hid/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, ...extra }),
+      });
+      const json = (await res.json()) as { status?: NativeBridgeStatus };
+      if (json.status) {
+        setBridgeStatus(json.status);
+        return json.status;
+      }
+    } catch {
+      // Ignore bridge error
+    }
+    return null;
+  };
+
+  // Handler: Connect Native OS HID Bridge (local) or WebHID Device (HTTPS fallback)
   const handleConnectWebHid = async () => {
+    if (bridgeStatus?.available) {
+      await hidManagerRef.current.disconnect();
+      const st = await callBridgeAction('connect');
+      if (st?.detectedTopology) {
+        applyHubTopology(st.detectedTopology);
+      }
+      return;
+    }
     const status = await hidManagerRef.current.requestRealHub();
     setConnectionInfo({ ...status });
     applyHubTopology(status.detectedTopology);
   };
 
   const handleDisconnectWebHid = async () => {
+    if (bridgeStatus?.available && bridgeStatus.connected) {
+      await callBridgeAction('disconnect');
+      return;
+    }
     const status = await hidManagerRef.current.disconnect();
     setConnectionInfo({ ...status });
   };
 
   const handleRefreshTopology = async () => {
+    if (bridgeStatus?.available && bridgeStatus.connected) {
+      const st = await callBridgeAction('queryTopology');
+      if (st?.detectedTopology) {
+        applyHubTopology(st.detectedTopology);
+      }
+      return;
+    }
     const topo = await hidManagerRef.current.queryTopology();
     applyHubTopology(topo);
     setConnectionInfo({ ...hidManagerRef.current.getStatus() });
   };
 
   const handleAutoDetectLeds = async () => {
+    if (bridgeStatus?.available && bridgeStatus.connected) {
+      const st = await callBridgeAction('autoDetectLeds');
+      if (st?.detectedTopology) {
+        applyHubTopology(st.detectedTopology);
+      }
+      return;
+    }
     const topo = await hidManagerRef.current.autoDetectLeds();
     applyHubTopology(topo);
     setConnectionInfo({ ...hidManagerRef.current.getStatus() });
@@ -414,6 +729,11 @@ export default function App() {
   const handlePanicOff = async () => {
     const nextPanic = !panicBlackoutActive;
     setPanicBlackoutActive(nextPanic);
+
+    if (bridgeStatus?.available && bridgeStatus.connected) {
+      await callBridgeAction('panicOff', { active: nextPanic });
+      return;
+    }
 
     if (nextPanic) {
       const zeroPackets = buildUmbraDirectRgbPackets({
@@ -436,6 +756,10 @@ export default function App() {
 
   // Handler: Send immediate full Direct RGB frame to hub
   const handleSendManualTestPacket = async () => {
+    if (bridgeStatus?.available && bridgeStatus.connected) {
+      sendBridgeState();
+      return;
+    }
     if (activeFramePackets.length > 0) {
       await hidManagerRef.current.sendFramePackets(activeFramePackets);
     } else {
@@ -483,8 +807,10 @@ export default function App() {
       unlockFullPower,
       reportId: adapterConfig.reportId,
     });
-    await hidManagerRef.current.sendFramePackets(packets);
-    setConnectionInfo({ ...hidManagerRef.current.getStatus() });
+    if (!(bridgeStatus?.available && bridgeStatus.connected)) {
+      await hidManagerRef.current.sendFramePackets(packets);
+      setConnectionInfo({ ...hidManagerRef.current.getStatus() });
+    }
   };
 
   const handleSetAllRoutingMode = (mode: PortRoutingMode) => {
@@ -579,6 +905,7 @@ export default function App() {
     setSpeed(50);
     setFpsTarget(60);
     setEngineRunning(true);
+    setKeepAliveOnSleep(true);
     setBpm(124);
     setCpuTemp(48);
     setGpuTemp(58);
@@ -611,9 +938,11 @@ export default function App() {
       <HeaderStatus
         activeSection={activeSection}
         onNavigate={handleNavigate}
-        connectionInfo={connectionInfo}
+        connectionInfo={effectiveConnectionInfo}
         onConnectWebHid={handleConnectWebHid}
         onDisconnectWebHid={handleDisconnectWebHid}
+        keepAliveOnSleep={keepAliveOnSleep}
+        onToggleKeepAliveOnSleep={() => setKeepAliveOnSleep((prev) => !prev)}
       />
 
       <main className="max-w-[1380px] w-full mx-auto px-4 sm:px-6 py-6 flex flex-col gap-6 flex-1">
@@ -643,7 +972,8 @@ export default function App() {
 
             {/* Hardware Engine Toolbar including Emergency Panic / Off */}
             <div className="flex flex-wrap items-center gap-2">
-              {connectionInfo.mode === 'webhid' && (
+              {(effectiveConnectionInfo.mode === 'webhid' ||
+                effectiveConnectionInfo.mode === 'native-bridge') && (
                 <>
                   <button
                     type="button"
@@ -723,25 +1053,39 @@ export default function App() {
               <div className="text-sm font-semibold text-slate-100 mt-0.5 flex items-center gap-1.5 font-mono">
                 <Usb className="w-4 h-4 text-amber-400 shrink-0" />
                 <span>
-                  {connectionInfo.mode === 'webhid'
-                    ? `USB Connected (1A86:${connectionInfo.productId.toString(16).toUpperCase()})`
+                  {effectiveConnectionInfo.mode === 'native-bridge'
+                    ? `Native HID Connected (1A86:${effectiveConnectionInfo.productId.toString(16).toUpperCase()})`
+                    : effectiveConnectionInfo.mode === 'webhid'
+                    ? `USB Connected (1A86:${effectiveConnectionInfo.productId.toString(16).toUpperCase()})`
                     : 'Virtual USBFAN Ready (0xFE04)'}
                 </span>
               </div>
               <div className="text-slate-400 mt-0.5 font-mono">
-                {connectionInfo.interfaceInfo}
+                {effectiveConnectionInfo.interfaceInfo}
               </div>
             </div>
 
             <div className="p-3 rounded-lg bg-slate-950/80 border border-slate-800/90">
-              <div className="text-slate-400">Độc quyền Endpoint (Exclusive Lock)</div>
-              <div className="text-sm font-semibold text-emerald-400 mt-0.5 font-mono">
-                {connectionInfo.exclusiveLockVerified
-                  ? 'Sẵn sàng ghi sendReport()'
-                  : 'Đang chờ cấp quyền'}
+              <div className="text-slate-400">Chạy nền &amp; Độc quyền Endpoint</div>
+              <div
+                className={`text-sm font-semibold mt-0.5 font-mono ${
+                  keepAliveOnSleep && (effectiveConnectionInfo.mode === 'native-bridge' || backgroundWorkerActive)
+                    ? 'text-emerald-400'
+                    : 'text-amber-400'
+                }`}
+              >
+                {effectiveConnectionInfo.mode === 'native-bridge' && keepAliveOnSleep
+                  ? 'Native OS Bridge ON'
+                  : keepAliveOnSleep && backgroundWorkerActive
+                  ? 'Web Worker Keep-Alive ON'
+                  : 'Tạm ngưng khi ẩn tab / Sleep'}
               </div>
               <div className="text-slate-400 mt-0.5">
-                Yêu cầu đóng AsiaHorse Center &amp; SignalRGB
+                {effectiveConnectionInfo.mode === 'native-bridge' && keepAliveOnSleep
+                  ? 'Toàn quyền Windows HID khi chơi game · Tự tắt khi đóng trình duyệt'
+                  : keepAliveOnSleep
+                  ? 'Giữ stream khi chuyển tab/game · Tự nối lại sau Sleep'
+                  : 'Chỉ stream khi tab đang mở (đã tắt chạy nền)'}
               </div>
             </div>
 
@@ -777,19 +1121,19 @@ export default function App() {
             </div>
           </div>
 
-          {connectionInfo.lastError && (
+          {effectiveConnectionInfo.lastError && (
             <div
               role="status"
               className="px-3.5 py-2.5 rounded-lg bg-amber-950/50 border border-amber-700/60 text-xs text-amber-200"
             >
-              {connectionInfo.lastError}
+              {effectiveConnectionInfo.lastError}
             </div>
           )}
         </section>
 
         {/* Color & 20W Power Control + Effect Engine */}
-        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-stretch">
-          <div className="xl:col-span-6 flex">
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+          <div className="xl:col-span-6 flex min-w-0">
             <ColorControl
               primaryColorHex={primaryColorHex}
               secondaryColorHex={secondaryColorHex}
@@ -815,7 +1159,7 @@ export default function App() {
             />
           </div>
 
-          <div className="xl:col-span-6 flex">
+          <div className="xl:col-span-6 flex min-w-0">
             <EffectSelector
               activeEffect={activeEffect}
               onSelectEffect={(eff) => {
@@ -871,7 +1215,7 @@ export default function App() {
         <div id="protocol">
           <ProtocolInspector
             packet={activePacket}
-            connectionInfo={connectionInfo}
+            connectionInfo={effectiveConnectionInfo}
             adapterConfig={adapterConfig}
             onChangeAdapterConfig={(patch) =>
               setAdapterConfig((prev) => ({ ...prev, ...patch }))

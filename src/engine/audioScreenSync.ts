@@ -95,6 +95,9 @@ export class AudioScreenSyncController {
    */
   public sampleAudioSpectrum(timestampMs: number, bpm = 124): AudioSpectrumData {
     if (this.liveAudioActive && this.analyser && this.freqBuffer) {
+      if (this.audioCtx && this.audioCtx.state === 'suspended') {
+        void this.audioCtx.resume().catch(() => {});
+      }
       this.analyser.getByteFrequencyData(this.freqBuffer);
       const bins: number[] = [];
       for (let i = 0; i < 16; i++) {
