@@ -58,6 +58,33 @@ export function createDefaultPorts(): PortConfig[] {
 }
 
 /**
+ * Reorders ports by moving the port matching sourcePortId to the index of targetPortId.
+ * Physical hardware portId (1..10) is preserved while visual & sequential/Merge order updates.
+ */
+export function reorderPortsById(
+  ports: PortConfig[],
+  sourcePortId: number,
+  targetPortId: number
+): PortConfig[] {
+  if (sourcePortId === targetPortId) return ports;
+  const fromIdx = ports.findIndex((p) => p.portId === sourcePortId);
+  const toIdx = ports.findIndex((p) => p.portId === targetPortId);
+  if (fromIdx < 0 || toIdx < 0) return ports;
+
+  const next = [...ports];
+  const [moved] = next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, moved);
+  return next;
+}
+
+/**
+ * Restores canonical physical port order (Port 01 -> Port 10) without losing port settings.
+ */
+export function sortPortsByPhysicalId(ports: PortConfig[]): PortConfig[] {
+  return [...ports].sort((a, b) => a.portId - b.portId);
+}
+
+/**
  * Converts HSL (h: 0-360, s: 0-100, l: 0-100) to RGBColor (0-255).
  */
 export function hslToRgb(h: number, s: number, l: number): RGBColor {
@@ -208,18 +235,17 @@ function renderEffectPixel(input: EffectPixelInput): RGBColor {
       const tailLen = 0.35;
       const headPos = (((timeSec * 0.65 + portPhaseShift * 0.25) % 1) + 1) % 1;
       const dist = (((headPos - normalizedPos) % 1) + 1) % 1;
-      const backdrop = scaleColor(secondaryRgb, 0.08);
       if (dist <= tailLen) {
         const intensity = Math.pow(1 - dist / tailLen, 2.2);
-        return lerpColor(backdrop, baseColor, intensity);
+        return scaleColor(lerpColor(secondaryRgb, baseColor, intensity), intensity);
       }
-      return backdrop;
+      return { r: 0, g: 0, b: 0 };
     }
 
     case 'TheaterChase': {
       const step = Math.floor(timeSec * 8 + portPhaseShift * 3);
       const phase = (((globalLedIndex - step) % 3) + 3) % 3;
-      return phase === 0 ? baseColor : scaleColor(secondaryRgb, 0.12);
+      return phase === 0 ? baseColor : { r: 0, g: 0, b: 0 };
     }
 
     case 'Scanner': {
@@ -228,7 +254,10 @@ function renderEffectPixel(input: EffectPixelInput): RGBColor {
       const dist = Math.abs(normalizedPos - beamPos);
       const sigma = 0.085;
       const glow = Math.exp(-(dist * dist) / (2 * sigma * sigma));
-      return lerpColor(scaleColor(secondaryRgb, 0.1), baseColor, glow);
+      if (glow < 0.05) {
+        return { r: 0, g: 0, b: 0 };
+      }
+      return scaleColor(lerpColor(secondaryRgb, baseColor, glow), glow);
     }
 
     case 'Sparkle': {
@@ -236,11 +265,10 @@ function renderEffectPixel(input: EffectPixelInput): RGBColor {
       const slot = Math.floor(tickRate);
       const decay = 1 - (tickRate - slot) * 0.85;
       const h = deterministicHash01(portId * 131 + ledIndex * 37 + slot * 911);
-      const ambient = scaleColor(secondaryRgb, 0.14);
       if (h > 0.78) {
-        return lerpColor(ambient, baseColor, decay);
+        return scaleColor(baseColor, decay);
       }
-      return ambient;
+      return { r: 0, g: 0, b: 0 };
     }
 
     case 'Fire': {
@@ -338,7 +366,7 @@ function renderEffectPixel(input: EffectPixelInput): RGBColor {
       if (energy >= threshold) {
         return lerpColor(baseColor, secondaryRgb, normalizedPos);
       }
-      return scaleColor(baseColor, 0.12);
+      return { r: 0, g: 0, b: 0 };
     }
 
     case 'ScreenSync': {

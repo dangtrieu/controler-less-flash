@@ -27,6 +27,8 @@ import { HidConnectionInfo, WebHidManager } from './hid/webHidManager';
 import {
   createDefaultPorts,
   renderAllPortsFrame,
+  reorderPortsById,
+  sortPortsByPhysicalId,
 } from './engine/effectsEngine';
 import {
   AudioScreenSyncController,
@@ -779,6 +781,16 @@ export default function App() {
     );
   };
 
+  // Handler: Reorder ports visually and for Merge / SequentialFanChase order
+  const handleReorderPorts = (sourcePortId: number, targetPortId: number) => {
+    setPorts((prev) => reorderPortsById(prev, sourcePortId, targetPortId));
+  };
+
+  // Handler: Restore physical Port 01 -> Port 10 order while preserving settings
+  const handleResetPortOrder = () => {
+    setPorts((prev) => sortPortsByPhysicalId(prev));
+  };
+
   // Handler: Apply current primary static color to all ports & stream Direct RGB packets
   const handleApplyStaticToAllPorts = async () => {
     setPanicBlackoutActive(false);
@@ -1182,6 +1194,8 @@ export default function App() {
             selectedPortId={selectedPortId}
             onSelectPort={setSelectedPortId}
             onUpdatePort={handleUpdatePort}
+            onReorderPorts={handleReorderPorts}
+            onResetPortOrder={handleResetPortOrder}
             onSetAllRoutingMode={handleSetAllRoutingMode}
             onSetAllEnabled={handleSetAllEnabled}
           />

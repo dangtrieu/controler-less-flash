@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { ArrowDown, ArrowUp, GripVertical, RotateCcw } from 'lucide-react';
 import {
   ALL_EFFECT_TYPES,
   EffectType,
@@ -16,6 +17,8 @@ interface PortGridProps {
   selectedPortId: number;
   onSelectPort: (portId: number) => void;
   onUpdatePort: (portId: number, patch: Partial<PortConfig>) => void;
+  onReorderPorts: (sourcePortId: number, targetPortId: number) => void;
+  onResetPortOrder: () => void;
   onSetAllRoutingMode: (mode: PortRoutingMode) => void;
   onSetAllEnabled: (enabled: boolean) => void;
 }
@@ -37,17 +40,56 @@ export const PortGrid: React.FC<PortGridProps> = ({
   selectedPortId,
   onSelectPort,
   onUpdatePort,
+  onReorderPorts,
+  onResetPortOrder,
   onSetAllRoutingMode,
   onSetAllEnabled,
 }) => {
   const [filterMode, setFilterMode] = useState<'ALL' | 'ENABLED' | PortRoutingMode>('ALL');
   const [ledDrafts, setLedDrafts] = useState<Record<number, string>>({});
+  const [draggedPortId, setDraggedPortId] = useState<number | null>(null);
+  const [dropTargetPortId, setDropTargetPortId] = useState<number | null>(null);
 
   const filteredPorts = ports.filter((p) => {
     if (filterMode === 'ALL') return true;
     if (filterMode === 'ENABLED') return p.enabled;
     return p.routingMode === filterMode;
   });
+
+  const isCustomOrder = ports.some((p, idx) => p.portId !== idx + 1);
+  const orderIndexMap = new Map<number, number>(
+    ports.map((p, idx) => [p.portId, idx + 1])
+  );
+
+  const handleDragStart = (e: React.DragEvent, portId: number) => {
+    setDraggedPortId(portId);
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', String(portId));
+  };
+
+  const handleDragOver = (e: React.DragEvent, targetPortId: number) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    if (draggedPortId !== null && draggedPortId !== targetPortId) {
+      setDropTargetPortId(targetPortId);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent, targetPortId: number) => {
+    e.preventDefault();
+    const rawId = Number.parseInt(e.dataTransfer.getData('text/plain'), 10);
+    const sourcePortId = Number.isNaN(rawId) ? draggedPortId : rawId;
+    if (sourcePortId !== null && sourcePortId !== targetPortId) {
+      onReorderPorts(sourcePortId, targetPortId);
+    }
+    setDraggedPortId(null);
+    setDropTargetPortId(null);
+  };
+
+  const handleDragEnd = () => {
+    setDraggedPortId(null);
+    setDropTargetPortId(null);
+  };
 
   const totalActiveLeds = ports
     .filter((p) => p.enabled)
@@ -69,7 +111,8 @@ export const PortGrid: React.FC<PortGridProps> = ({
           <p className="text-xs text-slate-400 mt-0.5">
             Thiết bị đầu cuối: Jonsbo ZA-120 (16 LED) / ZA-360 (48 LED) · ARGB 3-Pin (5V-D-G) · Tổng{' '}
             <span className="font-mono text-slate-200 tabular-nums">{totalActiveLeds}</span> bóng đang
-            bật
+            bật · Kéo thả hoặc bấm ↑/↓ để sắp xếp thứ tự chạy{' '}
+            <span className="text-slate-300">Merge / Tuần tự quạt</span>
           </p>
         </div>
 
@@ -118,40 +161,72 @@ export const PortGrid: React.FC<PortGridProps> = ({
             >
               Bật cả 10 cổng
             </button>
+            <button
+              type="button"
+              onClick={onResetPortOrder}
+              disabled={!isCustomOrder}
+              title="Đặt lại thứ tự hiển thị và chạy chuỗi về Port 01 – Port 10"
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                isCustomOrder
+                  ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/40 cursor-pointer'
+                  : 'bg-slate-900 text-slate-500 border border-slate-800 cursor-not-allowed'
+              }`}
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Thứ tự 01–10
+            </button>
           </div>
         </div>
       </div>
 
       {/* Visual Chassis & Jonsbo Fan Ring Preview Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-5 lg:grid-cols-10 gap-2.5">
-        {ports.map((port) => {
+        {ports.map((port, idx) => {
           const leds = portFrames[port.portId] || [];
-          const sampleRing = Array.from({ length: 12 }, (_, idx) => {
+          const sampleRing = Array.from({ length: 12 }, (_, ledIdx) => {
             if (!port.enabled || leds.length === 0) return '#1E293B';
-            const c = leds[Math.floor((idx / 12) * leds.length) % leds.length];
+            const c = leds[Math.floor((ledIdx / 12) * leds.length) % leds.length];
             return rgbToHex(c);
           });
           const isSelected = selectedPortId === port.portId;
+          const isDragging = draggedPortId === port.portId;
+          const isDropTarget = dropTargetPortId === port.portId;
           const portCode = `Port ${String(port.portId).padStart(2, '0')}`;
 
           return (
-            <button
+            <div
               key={port.portId}
-              type="button"
+              role="button"
+              tabIndex={0}
+              draggable
               onClick={() => onSelectPort(port.portId)}
-              aria-label={`Chọn ${portCode} - ${port.name}`}
-              className={`p-2.5 rounded-lg border text-left transition-colors flex flex-col items-center gap-2 cursor-pointer ${
-                isSelected
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onSelectPort(port.portId);
+                }
+              }}
+              onDragStart={(e) => handleDragStart(e, port.portId)}
+              onDragOver={(e) => handleDragOver(e, port.portId)}
+              onDrop={(e) => handleDrop(e, port.portId)}
+              onDragEnd={handleDragEnd}
+              aria-label={`Chọn ${portCode} - ${port.name} (vị trí #${idx + 1})`}
+              title="Kéo thả để thay đổi thứ tự kênh Port"
+              className={`p-2.5 rounded-lg border text-left transition-colors flex flex-col items-center gap-2 cursor-grab active:cursor-grabbing select-none ${
+                isDropTarget
+                  ? 'border-cyan-400 ring-2 ring-cyan-400/50 bg-slate-800'
+                  : isSelected
                   ? 'border-amber-400 bg-slate-800/80'
                   : port.enabled
                   ? 'border-slate-800 bg-slate-950/80 hover:border-slate-700'
                   : 'border-slate-900 bg-slate-950/30 opacity-60 hover:opacity-90'
-              }`}
+              } ${isDragging ? 'opacity-45' : ''}`}
             >
               <div className="w-full flex items-center justify-between text-xs font-mono tabular-nums">
                 <span className={isSelected ? 'text-amber-400 font-semibold' : 'text-slate-300'}>
                   P{String(port.portId).padStart(2, '0')}
                 </span>
+                <span className="text-slate-500 text-[11px]">#{idx + 1}</span>
                 <span className="text-slate-400">{port.ledCount}L</span>
               </div>
 
@@ -205,7 +280,7 @@ export const PortGrid: React.FC<PortGridProps> = ({
                   {port.enabled ? port.routingMode : 'OFF'}
                 </div>
               </div>
-            </button>
+            </div>
           );
         })}
       </div>
@@ -215,6 +290,7 @@ export const PortGrid: React.FC<PortGridProps> = ({
         <table className="w-full text-left border-collapse">
           <thead>
             <tr className="border-b border-slate-800 bg-slate-950/90 text-xs font-medium text-slate-400">
+              <th className="py-2.5 px-3">Thứ tự</th>
               <th className="py-2.5 px-3">Kênh</th>
               <th className="py-2.5 px-3">Trạng thái</th>
               <th className="py-2.5 px-3">Vị trí / Tên cụm quạt</th>
@@ -226,21 +302,82 @@ export const PortGrid: React.FC<PortGridProps> = ({
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-800/70 text-xs">
-            {filteredPorts.map((port) => {
+            {filteredPorts.map((port, filteredIdx) => {
               const leds = portFrames[port.portId] || [];
               const portLabel = `Port ${String(port.portId).padStart(2, '0')}`;
               const isSelected = selectedPortId === port.portId;
+              const isDragging = draggedPortId === port.portId;
+              const isDropTarget = dropTargetPortId === port.portId;
+              const orderNumber = orderIndexMap.get(port.portId) ?? filteredIdx + 1;
+              const prevPort = filteredIdx > 0 ? filteredPorts[filteredIdx - 1] : null;
+              const nextPort =
+                filteredIdx < filteredPorts.length - 1 ? filteredPorts[filteredIdx + 1] : null;
 
               return (
                 <tr
                   key={port.portId}
+                  draggable
                   onClick={() => onSelectPort(port.portId)}
+                  onDragStart={(e) => handleDragStart(e, port.portId)}
+                  onDragOver={(e) => handleDragOver(e, port.portId)}
+                  onDrop={(e) => handleDrop(e, port.portId)}
+                  onDragEnd={handleDragEnd}
                   className={`transition-colors ${
-                    isSelected
+                    isDropTarget
+                      ? 'bg-cyan-950/40 ring-1 ring-inset ring-cyan-400'
+                      : isSelected
                       ? 'bg-slate-800/60'
                       : 'bg-slate-900/40 hover:bg-slate-800/30'
-                  }`}
+                  } ${isDragging ? 'opacity-50' : ''}`}
                 >
+                  <td className="py-2.5 px-3 whitespace-nowrap">
+                    <div className="inline-flex items-center gap-1">
+                      <span
+                        title="Kéo thả hàng để sắp xếp"
+                        className="text-slate-500 hover:text-slate-300 cursor-grab active:cursor-grabbing"
+                      >
+                        <GripVertical className="w-3.5 h-3.5" />
+                      </span>
+                      <span className="w-6 text-center font-mono text-[11px] text-slate-400 tabular-nums">
+                        #{orderNumber}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={!prevPort}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (prevPort) onReorderPorts(port.portId, prevPort.portId);
+                        }}
+                        aria-label={`Đưa ${portLabel} lên trên`}
+                        title="Đưa lên"
+                        className={`p-1 rounded border transition-colors ${
+                          prevPort
+                            ? 'border-slate-700 bg-slate-950 text-slate-300 hover:border-amber-400 hover:text-amber-300 cursor-pointer'
+                            : 'border-slate-900 bg-slate-950/40 text-slate-700 cursor-not-allowed'
+                        }`}
+                      >
+                        <ArrowUp className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!nextPort}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (nextPort) onReorderPorts(port.portId, nextPort.portId);
+                        }}
+                        aria-label={`Đưa ${portLabel} xuống dưới`}
+                        title="Đưa xuống"
+                        className={`p-1 rounded border transition-colors ${
+                          nextPort
+                            ? 'border-slate-700 bg-slate-950 text-slate-300 hover:border-amber-400 hover:text-amber-300 cursor-pointer'
+                            : 'border-slate-900 bg-slate-950/40 text-slate-700 cursor-not-allowed'
+                        }`}
+                      >
+                        <ArrowDown className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </td>
+
                   <td className="py-2.5 px-3 font-mono font-semibold text-slate-200 whitespace-nowrap tabular-nums">
                     {portLabel}
                   </td>

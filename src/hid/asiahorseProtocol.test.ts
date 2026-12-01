@@ -26,6 +26,8 @@ import {
 import {
   createDefaultPorts,
   renderAllPortsFrame,
+  reorderPortsById,
+  sortPortsByPhysicalId,
   temperatureToThermalColor,
 } from '../engine/effectsEngine';
 
@@ -416,6 +418,43 @@ test('FanRingChase rotates an identical 16-LED circular chasing arc on each fan 
   assert.ok(litPerFan > 0 && litPerFan <= 7, `Expected 1..7 chasing arc LEDs per 16-LED fan, got ${litPerFan}`);
 });
 
+test('All chasing/running effects turn inactive LEDs strictly off (0,0,0) while running LEDs light up', () => {
+  const ports = createDefaultPorts().map((p, idx) => ({
+    ...p,
+    enabled: idx === 0,
+    ledCount: 32,
+  }));
+
+  const chasingEffects: EffectType[] = [
+    'Meteor',
+    'TheaterChase',
+    'Scanner',
+    'Sparkle',
+    'BaoDaiGia',
+    'FanRingChase',
+    'SequentialFanChase',
+  ];
+
+  for (const effect of chasingEffects) {
+    const frame = renderAllPortsFrame(ports, {
+      effect,
+      primaryColorHex: '#FF3366',
+      secondaryColorHex: '#00AAFF',
+      speed: 50,
+      brightnessPercent: 70,
+      unlockFullPower: false,
+      channelOrder: 'RGB',
+      timestampMs: 420,
+    });
+
+    const leds = frame[1];
+    const offCount = leds.filter((c) => c.r === 0 && c.g === 0 && c.b === 0).length;
+    const litCount = leds.length - offCount;
+    assert.ok(litCount > 0, `${effect} should have lit running LEDs`);
+    assert.ok(offCount > 0, `${effect} should turn non-running LEDs strictly off (0,0,0)`);
+  }
+});
+
 test('SequentialFanChase runs one fan at a time in sequence and loops back to the first fan', () => {
   // 2 ports x 16 LEDs + 1 port x 16 LEDs = 3 sequential fans
   const ports = createDefaultPorts().map((p, idx) => ({
@@ -487,5 +526,61 @@ test('SequentialFanChase runs one fan at a time in sequence and loops back to th
   assert.equal(isLit(fLoop[1]), true);
   assert.equal(isLit(fLoop[2]), false);
   assert.equal(isLit(fLoop[3]), false);
+});
+
+test('reorderPortsById updates SequentialFanChase order while preserving physical portIds and sortPortsByPhysicalId restores 1..10', () => {
+  const initial = createDefaultPorts().map((p, idx) => ({
+    ...p,
+    enabled: idx < 3,
+    ledCount: 16,
+  }));
+
+  const reordered = reorderPortsById(initial, 3, 1);
+  assert.deepEqual(
+    reordered.map((p) => p.portId),
+    [3, 1, 2, 4, 5, 6, 7, 8, 9, 10]
+  );
+  // Original array must remain immutable
+  assert.deepEqual(
+    initial.map((p) => p.portId),
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+  );
+
+  // At t=200ms, the first fan in reordered sequence is Port 3 instead of Port 1
+  const frame = renderAllPortsFrame(reordered, {
+    effect: 'SequentialFanChase',
+    primaryColorHex: '#FF00AA',
+    secondaryColorHex: '#38BDF8',
+    speed: 25,
+    brightnessPercent: 70,
+    unlockFullPower: false,
+    channelOrder: 'RGB',
+    timestampMs: 200,
+  });
+  const isLit = (leds: { r: number; g: number; b: number }[]) =>
+    leds.some((c) => c.r > 0 || c.g > 0 || c.b > 0);
+  assert.equal(isLit(frame[3]), true);
+  assert.equal(isLit(frame[1]), false);
+  assert.equal(isLit(frame[2]), false);
+
+  // Physical packet serializer still maps Port 01..Port 03 by physical portId (LEDs 32..47 hold Port 03)
+  const pkts = buildUmbraDirectRgbPackets({
+    ports: reordered,
+    portFrames: frame,
+    channelOrder: 'RGB',
+    brightnessPercent: 100,
+    unlockFullPower: true,
+  });
+  assert.ok(pkts.length >= 3);
+  // Packet 1 (LEDs 0..19 -> Port 01 [0..15] off) must have zeros for first 16 LEDs
+  assert.equal(pkts[0].payload[3], 0);
+  assert.equal(pkts[0].payload[4], 0);
+  assert.equal(pkts[0].payload[5], 0);
+
+  const restored = sortPortsByPhysicalId(reordered);
+  assert.deepEqual(
+    restored.map((p) => p.portId),
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+  );
 });
 
