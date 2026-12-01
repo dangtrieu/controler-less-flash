@@ -1,0 +1,6 @@
+{
+  "name": "RGB Sync Studio",
+  "description": "Direct USB HID controller for ASIAHORSE UMBRA ARGB & PWM HUB (VID: 0x1A86, PID: 0xFE05) and Jonsbo ZA-120/ZA-360 fans with real-time 60 FPS effects, 20W power protection, Music Sync, Screen Sync, and Smart Thermal Control.",
+  "requestFramePermissions": ["microphone", "display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
