@@ -83,6 +83,7 @@ export default function App() {
   const savedConfig = useMemo(() => loadSavedStudioConfig(), []);
   const hasSavedConfigRef = useRef<boolean>(Boolean(savedConfig));
   const bridgeHydratedRef = useRef<boolean>(false);
+  const bridgeAvailableRef = useRef<boolean>(false);
   const isHydratingFromBridgeRef = useRef<boolean>(false);
   const stateUpdatedAtRef = useRef<number>(savedConfig?.updatedAt ?? 0);
 
@@ -155,6 +156,9 @@ export default function App() {
   const [reverseDirection, setReverseDirection] = useState<boolean>(
     () => savedConfig?.reverseDirection ?? false
   );
+  const [dualRingSync, setDualRingSync] = useState<boolean>(
+    () => savedConfig?.dualRingSync ?? true
+  );
   const [backgroundWorkerActive, setBackgroundWorkerActive] = useState<boolean>(false);
   const [audioData, setAudioData] = useState<AudioSpectrumData>(() =>
     syncControllerRef.current.sampleAudioSpectrum(0, 124)
@@ -185,6 +189,7 @@ export default function App() {
         keepAliveOnSleep,
         keepRunningOnClose,
         reverseDirection,
+        dualRingSync,
         bpm,
         cpuTemp,
         gpuTemp,
@@ -210,6 +215,7 @@ export default function App() {
     keepAliveOnSleep,
     keepRunningOnClose,
     reverseDirection,
+    dualRingSync,
     bpm,
     cpuTemp,
     gpuTemp,
@@ -239,6 +245,7 @@ export default function App() {
       channelOrder,
       timestampMs,
       reverseDirection,
+      dualRingSync,
       audioLevels: {
         bass: audioData.bass,
         mid: audioData.mid,
@@ -260,6 +267,7 @@ export default function App() {
     channelOrder,
     timestampMs,
     reverseDirection,
+    dualRingSync,
     audioData,
     screenZones,
     cpuTemp,
@@ -343,6 +351,7 @@ export default function App() {
     keepAliveOnSleep,
     keepRunningOnClose,
     reverseDirection,
+    dualRingSync,
   });
   engineStateRef.current = {
     ports,
@@ -360,6 +369,7 @@ export default function App() {
     keepAliveOnSleep,
     keepRunningOnClose,
     reverseDirection,
+    dualRingSync,
   };
 
   const applyPersistedStateToUi = (nextState: PersistedStudioState) => {
@@ -380,6 +390,7 @@ export default function App() {
     setKeepAliveOnSleep(nextState.keepAliveOnSleep);
     setKeepRunningOnClose(nextState.keepRunningOnClose);
     setReverseDirection(nextState.reverseDirection);
+    setDualRingSync(nextState.dualRingSync);
     setBpm(nextState.bpm);
     setCpuTemp(nextState.cpuTemp);
     setGpuTemp(nextState.gpuTemp);
@@ -439,6 +450,7 @@ export default function App() {
         keepAliveOnSleep: s.keepAliveOnSleep,
         keepRunningOnClose: s.keepRunningOnClose,
         reverseDirection: s.reverseDirection,
+        dualRingSync: s.dualRingSync,
         isTabVisible,
         bpm: s.bpm,
         cpuTemp: s.cpuTemp,
@@ -453,6 +465,8 @@ export default function App() {
   // Connect to local Native OS HID Bridge & sync disk-persisted config without overwriting saved ports on reconnect
   useEffect(() => {
     let es: EventSource | null = null;
+    let reconnectTimer: number | null = null;
+    let needsResyncAfterReconnect = false;
     let disposed = false;
 
     void fetch('/api/hid/state')
@@ -466,6 +480,7 @@ export default function App() {
         ) => {
           if (disposed) return;
           if (json?.state) {
+            bridgeAvailableRef.current = true;
             const sanitizedServer = sanitizePersistedState(
               json.state,
               createDefaultPersistedState()
@@ -489,50 +504,71 @@ export default function App() {
         bridgeHydratedRef.current = true;
       });
 
-    try {
-      es = new EventSource('/api/hid/events');
-      es.onmessage = (event) => {
-        if (disposed) return;
-        try {
-          const payload = JSON.parse(event.data) as NativeBridgeStatus;
-          setBridgeStatus(payload);
-          if (payload.connected) {
-            void hidManagerRef.current.disconnect();
-            // Never overwrite user's saved port order/LEDs/enabled state on boot or reconnect
-            if (
-              !bridgeTopologyAppliedRef.current &&
-              payload.detectedTopology &&
-              !hasSavedConfigRef.current &&
-              !payload.hasPersistedState
-            ) {
-              bridgeTopologyAppliedRef.current = true;
-              applyHubTopology(payload.detectedTopology);
-            }
+    const connectSse = () => {
+      if (disposed) return;
+      try {
+        es = new EventSource('/api/hid/events');
+        es.onopen = () => {
+          if (disposed) return;
+          bridgeAvailableRef.current = true;
+          if (needsResyncAfterReconnect && bridgeHydratedRef.current) {
+            needsResyncAfterReconnect = false;
+            sendBridgeState();
           }
-        } catch {
-          // Ignore malformed SSE event
-        }
-      };
-      es.onerror = () => {
-        if (disposed) return;
-        es?.close();
-        es = null;
-        setBridgeStatus(null);
+        };
+        es.onmessage = (event) => {
+          if (disposed) return;
+          try {
+            const payload = JSON.parse(event.data) as NativeBridgeStatus;
+            bridgeAvailableRef.current = Boolean(payload.available);
+            setBridgeStatus(payload);
+            if (payload.connected) {
+              void hidManagerRef.current.disconnect();
+              // Never overwrite user's saved port order/LEDs/enabled state on boot or reconnect
+              if (
+                !bridgeTopologyAppliedRef.current &&
+                payload.detectedTopology &&
+                !hasSavedConfigRef.current &&
+                !payload.hasPersistedState
+              ) {
+                bridgeTopologyAppliedRef.current = true;
+                applyHubTopology(payload.detectedTopology);
+              }
+            }
+          } catch {
+            // Ignore malformed SSE event
+          }
+        };
+        es.onerror = () => {
+          if (disposed) return;
+          es?.close();
+          es = null;
+          needsResyncAfterReconnect = true;
+          setBridgeStatus(null);
+          if (reconnectTimer === null) {
+            reconnectTimer = window.setTimeout(() => {
+              reconnectTimer = null;
+              connectSse();
+            }, 2000);
+          }
+          void hidManagerRef.current.tryReconnectPairedHub().then((status) => {
+            setConnectionInfo({ ...status });
+            if (!hasSavedConfigRef.current) {
+              applyHubTopology(status.detectedTopology);
+            }
+          });
+        };
+      } catch {
         void hidManagerRef.current.tryReconnectPairedHub().then((status) => {
           setConnectionInfo({ ...status });
           if (!hasSavedConfigRef.current) {
             applyHubTopology(status.detectedTopology);
           }
         });
-      };
-    } catch {
-      void hidManagerRef.current.tryReconnectPairedHub().then((status) => {
-        setConnectionInfo({ ...status });
-        if (!hasSavedConfigRef.current) {
-          applyHubTopology(status.detectedTopology);
-        }
-      });
-    }
+      }
+    };
+
+    connectSse();
 
     const detachListeners = hidManagerRef.current.attachConnectionListeners(
       (status) => {
@@ -574,6 +610,9 @@ export default function App() {
 
     return () => {
       disposed = true;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
       es?.close();
       detachListeners();
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -588,7 +627,9 @@ export default function App() {
 
   // Push config updates immediately to Native OS HID Bridge whenever user changes any setting
   useEffect(() => {
-    if (!bridgeStatus?.available || !bridgeHydratedRef.current) return;
+    if ((!bridgeStatus?.available && !bridgeAvailableRef.current) || !bridgeHydratedRef.current) {
+      return;
+    }
     hasSavedConfigRef.current = true;
     sendBridgeState();
   }, [
@@ -607,6 +648,7 @@ export default function App() {
     keepAliveOnSleep,
     keepRunningOnClose,
     reverseDirection,
+    dualRingSync,
     bpm,
     cpuTemp,
     gpuTemp,
@@ -710,6 +752,7 @@ export default function App() {
         channelOrder: snapshot.channelOrder,
         timestampMs: elapsedMs,
         reverseDirection: snapshot.reverseDirection,
+        dualRingSync: snapshot.dualRingSync,
         audioLevels: {
           bass: sampledAudio.bass,
           mid: sampledAudio.mid,
@@ -1018,6 +1061,7 @@ export default function App() {
         speed,
         fpsTarget,
         reverseDirection,
+        dualRingSync,
       },
       ports,
     };
@@ -1052,6 +1096,7 @@ export default function App() {
     setKeepAliveOnSleep(true);
     setKeepRunningOnClose(true);
     setReverseDirection(false);
+    setDualRingSync(true);
     setBpm(124);
     setCpuTemp(48);
     setGpuTemp(58);
@@ -1377,6 +1422,8 @@ export default function App() {
               onChangeFpsTarget={setFpsTarget}
               reverseDirection={reverseDirection}
               onToggleReverseDirection={() => setReverseDirection((prev) => !prev)}
+              dualRingSync={dualRingSync}
+              onToggleDualRingSync={() => setDualRingSync((prev) => !prev)}
             />
           </div>
         </div>

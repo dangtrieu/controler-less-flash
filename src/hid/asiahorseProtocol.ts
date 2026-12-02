@@ -20,7 +20,7 @@ export const UMBRA_NATIVE_HEADER_0 = 0x52;
 export const UMBRA_NATIVE_HEADER_1 = 0x42;
 export const UMBRA_DIRECT_RGB_HEADER = 0x88;
 export const UMBRA_LEDS_PER_PACKET = 20;
-export const UMBRA_TARGET_WRITES_PER_SEC = 330;
+export const UMBRA_TARGET_WRITES_PER_SEC = 780;
 
 export const UMBRA_CMD_INFO = [0x00] as const;
 export const UMBRA_CMD_TOPOLOGY = [0x01, 0xFF] as const;

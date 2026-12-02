@@ -628,3 +628,97 @@ test('reverseDirection and per-port reversed flip LED animation order cleanly ac
   assert.equal(saved.ports.find((p) => p.portId === 2)?.reversed, false);
 });
 
+test('dualRingSync makes outer and inner LEDs of each fan run together across 32L, 68L, and 96L ports', () => {
+  const counts = [32, 32, 0, 68, 0, 0, 0, 0, 96, 32];
+  const base = createDefaultPersistedState();
+  const ports = base.ports.map((p, idx) => ({
+    ...p,
+    ledCount: counts[idx],
+    enabled: counts[idx] > 0,
+    routingMode: 'Merge' as const,
+  }));
+
+  const frame = renderAllPortsFrame(ports, {
+    effect: 'Rainbow',
+    primaryColorHex: '#00F5D4',
+    secondaryColorHex: '#38BDF8',
+    speed: 50,
+    brightnessPercent: 70,
+    unlockFullPower: false,
+    channelOrder: 'RGB',
+    timestampMs: 500,
+    dualRingSync: true,
+  });
+
+  // 32-LED fan port: outer 0..15 and inner 16..31 match identically
+  assert.deepEqual(frame[1].slice(0, 16), frame[1].slice(16, 32));
+  assert.deepEqual(frame[2].slice(0, 16), frame[2].slice(16, 32));
+  assert.deepEqual(frame[10].slice(0, 16), frame[10].slice(16, 32));
+
+  // 68-LED port: halves 0..33 and 34..67 run together
+  assert.deepEqual(frame[4].slice(0, 34), frame[4].slice(34, 68));
+
+  // 96-LED port (3 x 32L fans): each fan's 16 outer and 16 inner LEDs run together
+  assert.deepEqual(frame[9].slice(0, 16), frame[9].slice(16, 32));
+  assert.deepEqual(frame[9].slice(32, 48), frame[9].slice(48, 64));
+  assert.deepEqual(frame[9].slice(64, 80), frame[9].slice(80, 96));
+
+  assert.equal(base.dualRingSync, true);
+  const toggled = sanitizePersistedState({ dualRingSync: false }, base);
+  assert.equal(toggled.dualRingSync, false);
+});
+
+test('Dense fan clusters (68L/96L) produce smooth multi-LED feathered ribbons across Meteor and TheaterChase', () => {
+  const counts = [32, 32, 0, 68, 0, 0, 0, 0, 96, 32];
+  const base = createDefaultPersistedState();
+  const ports = base.ports.map((p, idx) => ({
+    ...p,
+    ledCount: counts[idx],
+    enabled: counts[idx] > 0,
+    routingMode: 'Merge' as const,
+  }));
+
+  const meteorFrame = renderAllPortsFrame(ports, {
+    effect: 'Meteor',
+    primaryColorHex: '#00F5D4',
+    secondaryColorHex: '#38BDF8',
+    speed: 12,
+    brightnessPercent: 70,
+    unlockFullPower: false,
+    channelOrder: 'RGB',
+    timestampMs: 800,
+    dualRingSync: true,
+  });
+
+  // 96L cluster (48 paired LEDs) + total 130 merged LEDs should have a wide smooth tail (~24+ logical LEDs lit)
+  const allMerged = [
+    ...meteorFrame[1].slice(0, 16),
+    ...meteorFrame[2].slice(0, 16),
+    ...meteorFrame[4].slice(0, 34),
+    ...meteorFrame[9].slice(0, 16),
+    ...meteorFrame[9].slice(32, 48),
+    ...meteorFrame[9].slice(64, 80),
+    ...meteorFrame[10].slice(0, 16),
+  ];
+  const litMeteor = allMerged.filter((c) => c.r > 0 || c.g > 0 || c.b > 0);
+  const softFadeLeds = allMerged.filter((c) => c.g > 0 && c.g < 40);
+  assert.ok(litMeteor.length >= 22, `Expected rich Meteor tail >= 22 logical LEDs, got ${litMeteor.length}`);
+  assert.ok(softFadeLeds.length >= 4, `Expected gradual low-end feathering without abrupt snap-off`);
+
+  // Dense TheaterChase on 96L should produce multi-LED smooth pulses (>1 lit LED per pulse, gradual edges)
+  const chaseFrame = renderAllPortsFrame(ports, {
+    effect: 'TheaterChase',
+    primaryColorHex: '#00F5D4',
+    secondaryColorHex: '#38BDF8',
+    speed: 25,
+    brightnessPercent: 70,
+    unlockFullPower: false,
+    channelOrder: 'RGB',
+    timestampMs: 400,
+    dualRingSync: true,
+  });
+  const fanClusterOuter = chaseFrame[9].slice(0, 16);
+  const midGlow = fanClusterOuter.filter((c) => c.g > 10 && c.g < 220);
+  assert.ok(midGlow.length >= 2, 'Expected smooth intermediate brightness wings on dense TheaterChase');
+});
+

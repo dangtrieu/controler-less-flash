@@ -21,6 +21,7 @@ export interface EngineStateParams {
   channelOrder: ChannelOrder;
   timestampMs: number;
   reverseDirection?: boolean;
+  dualRingSync?: boolean;
   audioLevels?: { bass: number; mid: number; treble: number };
   screenZoneColors?: RGBColor[];
   cpuTempCelsius?: number;
@@ -103,6 +104,7 @@ export interface PersistedStudioState {
   keepAliveOnSleep: boolean;
   keepRunningOnClose: boolean;
   reverseDirection: boolean;
+  dualRingSync: boolean;
   bpm: number;
   cpuTemp: number;
   gpuTemp: number;
@@ -126,6 +128,7 @@ export function createDefaultPersistedState(): PersistedStudioState {
     keepAliveOnSleep: true,
     keepRunningOnClose: true,
     reverseDirection: false,
+    dualRingSync: true,
     bpm: 124,
     cpuTemp: 48,
     gpuTemp: 58,
@@ -234,6 +237,8 @@ export function sanitizePersistedState(
       typeof r.reverseDirection === 'boolean'
         ? r.reverseDirection
         : base.reverseDirection,
+    dualRingSync:
+      typeof r.dualRingSync === 'boolean' ? r.dualRingSync : base.dualRingSync,
     bpm:
       typeof r.bpm === 'number' && Number.isFinite(r.bpm)
         ? Math.max(60, Math.min(200, Math.round(r.bpm)))
@@ -423,18 +428,28 @@ function renderEffectPixel(input: EffectPixelInput): RGBColor {
     }
 
     case 'Meteor': {
-      // Crisp, decisive meteor: tight bright head + short exponential tail with hard cutoff to black
-      const tailLen = Math.min(0.24, Math.max(0.09, 18 / Math.max(16, chainLedCount)));
-      const headCoreLen = tailLen * 0.28;
-      const headPos = (((timeSec * 0.95 + portPhaseShift * 0.25) % 1) + 1) % 1;
+      // Sub-pixel feathered bow wave + perceptual tail & density-normalized velocity for large fan clusters
+      const chainLen = Math.max(16, chainLedCount);
+      const tailLen = Math.min(0.40, Math.max(0.09, 22 / chainLen));
+      const headCoreLen = Math.min(tailLen * 0.24, Math.max(0.015, 2.0 / chainLen));
+      const leadFeatherLen = Math.min(tailLen * 0.25, 2.5 / chainLen);
+      const densityRate = chainLen > 24 ? Math.pow(24 / chainLen, 0.45) : 1;
+      const headPos = (((timeSec * 0.95 * densityRate + portPhaseShift * 0.25) % 1) + 1) % 1;
       const dist = (((headPos - normalizedPos) % 1) + 1) % 1;
+      const distAhead = (((normalizedPos - headPos) % 1) + 1) % 1;
+
+      if (distAhead > 0 && distAhead <= leadFeatherLen) {
+        const edge = 0.5 - 0.5 * Math.cos((1 - distAhead / leadFeatherLen) * Math.PI);
+        const intensity = edge * edge;
+        return intensity >= 0.004 ? scaleColor(baseColor, intensity) : { r: 0, g: 0, b: 0 };
+      }
       if (dist <= headCoreLen) {
         return baseColor;
       }
       if (dist <= tailLen) {
         const tailProgress = (dist - headCoreLen) / (tailLen - headCoreLen);
-        const intensity = Math.pow(1 - tailProgress, 2.6);
-        if (intensity < 0.14) {
+        const intensity = Math.pow(1 - tailProgress, 2.2);
+        if (intensity < 0.004) {
           return { r: 0, g: 0, b: 0 };
         }
         return scaleColor(lerpColor(secondaryRgb, baseColor, intensity), intensity);
@@ -443,30 +458,55 @@ function renderEffectPixel(input: EffectPixelInput): RGBColor {
     }
 
     case 'TheaterChase': {
-      const step = Math.floor(timeSec * 8 + portPhaseShift * 3);
-      const phase = (((globalLedIndex - step) % 3) + 3) % 3;
-      return phase === 0 ? baseColor : { r: 0, g: 0, b: 0 };
+      // Density-adaptive continuous sub-pixel runner with cosine-squared soft edges
+      const period = chainLedCount >= 40 ? 6 : chainLedCount >= 24 ? 4.5 : 3;
+      const wing = period === 3 ? 0.25 : period * 0.25;
+      const plateauEnd = period === 3 ? 0.75 : period * 0.35;
+      const activeEnd = period === 3 ? 1.0 : period * 0.60;
+      const phasePos =
+        (((globalLedIndex - timeSec * 2.5 * period - portPhaseShift * period) % period) + period) %
+        period;
+
+      if (phasePos >= wing && phasePos <= plateauEnd) {
+        return baseColor;
+      }
+      if (phasePos < wing) {
+        const s = Math.sin((phasePos / wing) * (Math.PI / 2));
+        const edge = period === 3 ? s : s * s;
+        return edge >= 0.004 ? scaleColor(baseColor, edge) : { r: 0, g: 0, b: 0 };
+      }
+      if (phasePos < activeEnd) {
+        const s = Math.sin(((activeEnd - phasePos) / wing) * (Math.PI / 2));
+        const edge = period === 3 ? s : s * s;
+        return edge >= 0.004 ? scaleColor(baseColor, edge) : { r: 0, g: 0, b: 0 };
+      }
+      return { r: 0, g: 0, b: 0 };
     }
 
     case 'Scanner': {
       const cycle = (((timeSec * 0.9 + portPhaseShift * 0.4) % 2) + 2) % 2;
       const beamPos = cycle <= 1 ? cycle : 2 - cycle;
       const dist = Math.abs(normalizedPos - beamPos);
-      const sigma = 0.085;
-      const glow = Math.exp(-(dist * dist) / (2 * sigma * sigma));
-      if (glow < 0.05) {
+      const sigma = Math.max(0.085, 2.8 / Math.max(16, chainLedCount));
+      const rawGlow = Math.exp(-(dist * dist) / (2 * sigma * sigma));
+      const glow = Math.pow(rawGlow, 1.35);
+      if (glow < 0.004) {
         return { r: 0, g: 0, b: 0 };
       }
       return scaleColor(lerpColor(secondaryRgb, baseColor, glow), glow);
     }
 
     case 'Sparkle': {
-      const tickRate = timeSec * 6;
-      const slot = Math.floor(tickRate);
-      const decay = 1 - (tickRate - slot) * 0.85;
-      const h = deterministicHash01(portId * 131 + ledIndex * 37 + slot * 911);
-      if (h > 0.78) {
-        return scaleColor(baseColor, decay);
+      // Staggered asynchronous twinkle envelope per LED instead of global discrete stepping
+      const pixelSeed = deterministicHash01(portId * 131 + ledIndex * 37);
+      const cycle = timeSec * 1.45 + pixelSeed * 17.0;
+      const slot = Math.floor(cycle);
+      const phase = cycle - slot;
+      const active = deterministicHash01(portId * 197 + ledIndex * 53 + slot * 911);
+      if (active > 0.72) {
+        const env = Math.sin(phase * Math.PI);
+        const intensity = env * env;
+        return intensity >= 0.005 ? scaleColor(baseColor, intensity) : { r: 0, g: 0, b: 0 };
       }
       return { r: 0, g: 0, b: 0 };
     }
@@ -501,9 +541,11 @@ function renderEffectPixel(input: EffectPixelInput): RGBColor {
           : normalizedPos < 0.75
           ? audio.mid
           : audio.treble;
-      const threshold = (ledIndex % 16) / 16;
-      if (energy >= threshold) {
-        return lerpColor(baseColor, secondaryRgb, normalizedPos);
+      const barHeight = Math.max(0, Math.min(1, energy)) * 16;
+      const ledPos = ledIndex % 16;
+      const fill = Math.max(0, Math.min(1, barHeight - ledPos));
+      if (fill >= 0.005) {
+        return scaleColor(lerpColor(baseColor, secondaryRgb, normalizedPos), fill * fill);
       }
       return { r: 0, g: 0, b: 0 };
     }
@@ -511,11 +553,11 @@ function renderEffectPixel(input: EffectPixelInput): RGBColor {
     case 'ScreenSync': {
       const zones = params.screenZoneColors;
       if (zones && zones.length > 0) {
-        const zoneIndex = Math.min(
-          zones.length - 1,
-          Math.floor(normalizedPos * zones.length)
-        );
-        return zones[zoneIndex];
+        if (zones.length === 1) return zones[0];
+        const fIdx = Math.max(0, Math.min(zones.length - 1, normalizedPos * (zones.length - 1)));
+        const i0 = Math.floor(fIdx);
+        const i1 = Math.min(zones.length - 1, i0 + 1);
+        return lerpColor(zones[i0], zones[i1], fIdx - i0);
       }
       const curtainT = 0.5 + 0.5 * Math.cos(normalizedPos * Math.PI + timeSec * 1.5);
       return lerpColor(primaryRgb, secondaryRgb, curtainT);
@@ -532,10 +574,36 @@ function renderEffectPixel(input: EffectPixelInput): RGBColor {
   }
 }
 
+export function resolveDualRingLogicalCount(
+  portLedCount: number,
+  dualRingSync: boolean
+): number {
+  const count = Math.max(0, Math.round(portLedCount));
+  if (!dualRingSync || count < 16) return count;
+  if (count % 32 === 0) return count / 2;
+  return Math.floor(count / 2);
+}
+
+export function mapDualRingLocalIndex(
+  localIdx: number,
+  portLedCount: number,
+  dualRingSync: boolean
+): number {
+  if (!dualRingSync || portLedCount < 16) return localIdx;
+  if (portLedCount % 32 === 0) {
+    const fanBlock = Math.floor(localIdx / 32);
+    const inFan = localIdx % 32;
+    const pairedInFan = inFan < 16 ? inFan : inFan - 16;
+    return fanBlock * 16 + pairedInFan;
+  }
+  const half = Math.floor(portLedCount / 2);
+  return localIdx < half ? localIdx : (localIdx - half) % half;
+}
+
 /**
  * Computes per-LED colors for all 10 ports at a given animation timestamp.
  * Supports Sync (all follow global effect), Async (independent phase/override per port),
- * and Merge (treats all enabled ports as one continuous daisy-chained LED canvas).
+ * Merge (continuous daisy-chained LED canvas), and dualRingSync (outer + inner fan rings move together).
  */
 export function renderAllPortsFrame(
   ports: PortConfig[],
@@ -546,11 +614,16 @@ export function renderAllPortsFrame(
   const secondaryRgb = hexToRgb(params.secondaryColorHex);
   const speedFactor = Math.max(0.15, params.speed / 25);
   const timeSec = (params.timestampMs / 1000) * speedFactor;
+  const dualRingSync = Boolean(params.dualRingSync);
 
   const mergePorts = ports.filter(
     (p) => p.enabled && p.routingMode === 'Merge' && p.ledCount > 0
   );
-  const totalMergedLeds = mergePorts.reduce((acc, p) => acc + p.ledCount, 0) || 1;
+  const totalMergedLeds =
+    mergePorts.reduce(
+      (acc, p) => acc + resolveDualRingLogicalCount(p.ledCount, dualRingSync),
+      0
+    ) || 1;
   let mergedOffset = 0;
 
   for (const port of ports) {
@@ -577,29 +650,31 @@ export function renderAllPortsFrame(
     const portPhaseShift = isAsync ? port.portId * 0.65 : 0;
     const globalReversed = Boolean(params.reverseDirection);
     const portReversed = Boolean(port.reversed);
+    const logicalCount = resolveDualRingLogicalCount(count, dualRingSync);
     const leds: RGBColor[] = [];
 
     for (let i = 0; i < count; i++) {
       const localIdx = portReversed ? count - 1 - i : i;
-      const mergedLinearIdx = mergedOffset + localIdx;
+      const pairedIdx = mapDualRingLocalIndex(localIdx, count, dualRingSync);
+      const mergedLinearIdx = mergedOffset + pairedIdx;
       const effectiveGlobalIdx = isMerged
         ? globalReversed
           ? totalMergedLeds - 1 - mergedLinearIdx
           : mergedLinearIdx
         : globalReversed
-        ? count - 1 - localIdx
-        : localIdx;
+        ? logicalCount - 1 - pairedIdx
+        : pairedIdx;
       const normalizedPos = isMerged
         ? effectiveGlobalIdx / totalMergedLeds
-        : effectiveGlobalIdx / count;
+        : effectiveGlobalIdx / logicalCount;
 
       leds.push(
         renderEffectPixel({
           effect: activeEffect,
           portId: port.portId,
-          ledIndex: localIdx,
+          ledIndex: pairedIdx,
           globalLedIndex: effectiveGlobalIdx,
-          chainLedCount: isMerged ? totalMergedLeds : count,
+          chainLedCount: isMerged ? totalMergedLeds : logicalCount,
           normalizedPos,
           timeSec,
           portPhaseShift,
@@ -612,7 +687,7 @@ export function renderAllPortsFrame(
     }
 
     if (port.routingMode === 'Merge') {
-      mergedOffset += count;
+      mergedOffset += logicalCount;
     }
 
     result[port.portId] = leds;

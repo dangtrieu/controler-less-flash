@@ -125,6 +125,7 @@ function extractPersistedSlice(state: BridgeEngineState): PersistedStudioState {
     keepAliveOnSleep: state.keepAliveOnSleep,
     keepRunningOnClose: state.keepRunningOnClose,
     reverseDirection: state.reverseDirection,
+    dualRingSync: state.dualRingSync,
     bpm: state.bpm,
     cpuTemp: state.cpuTemp,
     gpuTemp: state.gpuTemp,
@@ -144,6 +145,7 @@ export class NativeHidService {
   private clients = new Set<ServerResponse>();
   private shutdownTimer: NodeJS.Timeout | null = null;
   private streamTimer: NodeJS.Timeout | null = null;
+  private streamImmediate: NodeJS.Immediate | null = null;
   private autoReconnectTimer: NodeJS.Timeout | null = null;
   private saveTimer: NodeJS.Timeout | null = null;
   private streamInFlight = false;
@@ -552,6 +554,7 @@ export class NativeHidService {
       patch.keepAliveOnSleep !== undefined ||
       patch.keepRunningOnClose !== undefined ||
       patch.reverseDirection !== undefined ||
+      patch.dualRingSync !== undefined ||
       patch.bpm !== undefined ||
       patch.cpuTemp !== undefined ||
       patch.gpuTemp !== undefined ||
@@ -666,17 +669,47 @@ export class NativeHidService {
   }
 
   private ensureStreamLoop(): void {
-    if (this.streamTimer) return;
+    if (this.streamTimer || this.streamImmediate) return;
     let lastStatusPush = 0;
 
-    this.streamTimer = setInterval(() => {
-      if (this.streamInFlight) return;
-      if (!this.status.connected) return;
-      if (!this.state.engineRunning || this.state.panicBlackoutActive) return;
+    const scheduleTick = (delayMs: number) => {
+      if (this.streamTimer) {
+        clearTimeout(this.streamTimer);
+        this.streamTimer = null;
+      }
+      if (this.streamImmediate) {
+        clearImmediate(this.streamImmediate);
+        this.streamImmediate = null;
+      }
+      if (delayMs <= 1) {
+        this.streamImmediate = setImmediate(runTick);
+      } else {
+        this.streamTimer = setTimeout(runTick, delayMs);
+      }
+    };
+
+    const runTick = () => {
+      this.streamTimer = null;
+      this.streamImmediate = null;
+      if (this.streamInFlight) {
+        scheduleTick(8);
+        return;
+      }
+      if (!this.status.connected) {
+        scheduleTick(250);
+        return;
+      }
+      if (!this.state.engineRunning || this.state.panicBlackoutActive) {
+        scheduleTick(50);
+        return;
+      }
 
       const effectiveVisible =
         this.clients.size === 0 ? true : this.state.isTabVisible;
-      if (!this.state.keepAliveOnSleep && !effectiveVisible) return;
+      if (!this.state.keepAliveOnSleep && !effectiveVisible) {
+        scheduleTick(60);
+        return;
+      }
 
       const elapsedMs = Date.now() - this.startTimeMs;
       const audioLevels =
@@ -698,6 +731,7 @@ export class NativeHidService {
         channelOrder: this.state.channelOrder,
         timestampMs: elapsedMs,
         reverseDirection: this.state.reverseDirection,
+        dualRingSync: this.state.dualRingSync,
         audioLevels,
         screenZoneColors,
         cpuTempCelsius: this.state.cpuTemp,
@@ -712,22 +746,28 @@ export class NativeHidService {
         unlockFullPower: this.state.unlockFullPower,
         reportId: this.state.adapterConfig.reportId,
       });
-      if (packets.length === 0) return;
+      if (packets.length === 0) {
+        scheduleTick(40);
+        return;
+      }
 
       const baseMs = Math.round(1000 / this.state.fpsTarget);
       const safeHwMs = Math.ceil((packets.length * 1000) / UMBRA_TARGET_WRITES_PER_SEC);
+      const targetIntervalMs = Math.max(baseMs, safeHwMs);
       const now = Date.now();
-      if (now - this.lastStreamAt < Math.max(baseMs, safeHwMs) - 2) {
+      const elapsedSinceLast = now - this.lastStreamAt;
+      if (elapsedSinceLast < targetIntervalMs - 2) {
+        scheduleTick(targetIntervalMs - elapsedSinceLast);
         return;
       }
 
       this.streamInFlight = true;
       this.lastStreamAt = now;
-      const b64List = packets
-        .map((p) => Buffer.from(p.fullReportBytes).toString('base64'))
-        .join(',');
+      const packedB64 = Buffer.concat(
+        packets.map((p) => p.fullReportBytes)
+      ).toString('base64');
 
-      void this.sendWorkerCommand(`FRAME:${b64List}`)
+      void this.sendWorkerCommand(`FRAMEBATCH:${targetIntervalMs}:${packedB64}`)
         .then((resLine) => {
           if (resLine.startsWith('OK:FRAME:')) {
             this.status.packetsSent += packets.length;
@@ -753,14 +793,22 @@ export class NativeHidService {
         })
         .finally(() => {
           this.streamInFlight = false;
+          const remaining = targetIntervalMs - (Date.now() - now);
+          scheduleTick(remaining <= 1 ? 0 : remaining);
         });
-    }, 16);
+    };
+
+    scheduleTick(4);
   }
 
   private stopStreamLoop(): void {
     if (this.streamTimer) {
-      clearInterval(this.streamTimer);
+      clearTimeout(this.streamTimer);
       this.streamTimer = null;
+    }
+    if (this.streamImmediate) {
+      clearImmediate(this.streamImmediate);
+      this.streamImmediate = null;
     }
   }
 

@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowLeftRight } from 'lucide-react';
+import { ArrowLeftRight, Layers } from 'lucide-react';
 import { EffectType } from '../hid/asiahorseProtocol';
 
 interface EffectSelectorProps {
@@ -11,6 +11,8 @@ interface EffectSelectorProps {
   onChangeFpsTarget: (fps: 30 | 60) => void;
   reverseDirection: boolean;
   onToggleReverseDirection: () => void;
+  dualRingSync: boolean;
+  onToggleDualRingSync: () => void;
 }
 
 const EFFECTS_CATALOG: Array<{
@@ -102,6 +104,8 @@ export const EffectSelector: React.FC<EffectSelectorProps> = ({
   onChangeFpsTarget,
   reverseDirection,
   onToggleReverseDirection,
+  dualRingSync,
+  onToggleDualRingSync,
 }) => {
   return (
     <section
@@ -203,20 +207,37 @@ export const EffectSelector: React.FC<EffectSelectorProps> = ({
           </span>
         </div>
 
-        <button
-          type="button"
-          onClick={onToggleReverseDirection}
-          aria-pressed={reverseDirection}
-          title="Đảo ngược chiều chạy của hiệu ứng LED (Thuận / Ngược)"
-          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-            reverseDirection
-              ? 'bg-amber-500/15 text-amber-300 border-amber-500/50 hover:bg-amber-500/25'
-              : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700 hover:text-slate-100'
-          }`}
-        >
-          <ArrowLeftRight className="w-3.5 h-3.5" />
-          <span>{reverseDirection ? 'Chiều chạy: Đảo ngược ↺' : 'Chiều chạy: Thuận ↻'}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onToggleDualRingSync}
+            aria-pressed={dualRingSync}
+            title="Đồng bộ vòng LED ngoài và LED cánh bên trong của mỗi quạt để cả hai chạy cùng lúc thay vì chạy lần lượt"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              dualRingSync
+                ? 'bg-emerald-950/80 text-emerald-300 border-emerald-700/70 hover:bg-emerald-900/80'
+                : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700 hover:text-slate-100'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span>{dualRingSync ? 'Ngoài + Trong Fan: CÙNG NHAU' : 'Ngoài + Trong Fan: NỐI TIẾP'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleReverseDirection}
+            aria-pressed={reverseDirection}
+            title="Đảo ngược chiều chạy của hiệu ứng LED (Thuận / Ngược)"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              reverseDirection
+                ? 'bg-amber-500/15 text-amber-300 border-amber-500/50 hover:bg-amber-500/25'
+                : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700 hover:text-slate-100'
+            }`}
+          >
+            <ArrowLeftRight className="w-3.5 h-3.5" />
+            <span>{reverseDirection ? 'Chiều chạy: Đảo ngược ↺' : 'Chiều chạy: Thuận ↻'}</span>
+          </button>
+        </div>
       </div>
     </section>
   );

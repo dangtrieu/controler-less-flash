@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @"
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -78,14 +79,32 @@ public class UmbraNativeHid {
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern IntPtr CreateEvent(IntPtr lpEventAttributes, bool bManualReset, bool bInitialState, string lpName);
   [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool ResetEvent(IntPtr hEvent);
+  [DllImport("kernel32.dll", SetLastError = true)]
   static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern bool CloseHandle(IntPtr hObject);
+  [DllImport("winmm.dll")]
+  static extern uint timeBeginPeriod(uint uPeriod);
+  [DllImport("winmm.dll")]
+  static extern uint timeEndPeriod(uint uPeriod);
 
   private static IntPtr _handle = new IntPtr(-1);
+  private static IntPtr _writeEvent = CreateEvent(IntPtr.Zero, true, false, null);
   private static string _devicePath = null;
   private static ushort _vendorId = 0x1A86;
   private static ushort _productId = 0xFE04;
+  private static bool _timerBoostActive = false;
+
+  public static void SetTimerResolution(bool enable) {
+    if (enable && !_timerBoostActive) {
+      timeBeginPeriod(1);
+      _timerBoostActive = true;
+    } else if (!enable && _timerBoostActive) {
+      timeEndPeriod(1);
+      _timerBoostActive = false;
+    }
+  }
 
   public static string FindDevicePath() {
     Guid hidGuid;
@@ -161,14 +180,14 @@ public class UmbraNativeHid {
 
   public static bool WriteReport65(byte[] report65) {
     if (_handle == new IntPtr(-1)) return false;
-    IntPtr evW = CreateEvent(IntPtr.Zero, true, false, null);
-    OVERLAPPED ovW = new OVERLAPPED { hEvent = evW };
+    ResetEvent(_writeEvent);
+    OVERLAPPED ovW = new OVERLAPPED { hEvent = _writeEvent };
     uint written = 0;
     bool ok = WriteFile(_handle, report65, 65, out written, ref ovW);
     if (!ok) {
       int err = Marshal.GetLastWin32Error();
       if (err == 997) {
-        if (WaitForSingleObject(evW, 800) == 0) {
+        if (WaitForSingleObject(_writeEvent, 800) == 0) {
           ok = GetOverlappedResult(_handle, ref ovW, out written, false);
         } else {
           CancelIo(_handle);
@@ -176,12 +195,32 @@ public class UmbraNativeHid {
         }
       }
     }
-    CloseHandle(evW);
     if (!ok || written != 65) {
       CloseDevice();
       return false;
     }
     return true;
+  }
+
+  public static int WriteFrameBatchBase64(string packedB64, int minFrameMs) {
+    if (_handle == new IntPtr(-1) || string.IsNullOrEmpty(packedB64)) return -1;
+    Stopwatch sw = minFrameMs > 0 ? Stopwatch.StartNew() : null;
+    byte[] all = Convert.FromBase64String(packedB64);
+    int count = all.Length / 65;
+    byte[] packet = new byte[65];
+    for (int i = 0; i < count; i++) {
+      Buffer.BlockCopy(all, i * 65, packet, 0, 65);
+      if (!WriteReport65(packet)) {
+        return -1;
+      }
+    }
+    if (sw != null) {
+      int rem = minFrameMs - (int)sw.ElapsedMilliseconds;
+      if (rem > 1) {
+        Thread.Sleep(rem - 1);
+      }
+    }
+    return count;
   }
 
   public static byte[] ReadReport65(uint timeoutMs) {
@@ -251,6 +290,7 @@ function Initialize-UmbraHub {
   Write-Output "OK:CONNECTED:$pidHex`:$infoB64`:$topoB64"
 }
 
+[UmbraNativeHid]::SetTimerResolution($true)
 Write-Output "READY"
 [Console]::Out.Flush()
 
@@ -290,6 +330,25 @@ while ($true) {
       [UmbraNativeHid]::CloseDevice()
     }
     Write-Output "OK:CLOSED"
+  } elseif ($line.StartsWith("FRAMEBATCH:")) {
+    if (-not [UmbraNativeHid]::IsOpen()) {
+      Write-Output "ERR:NOT_OPEN"
+      continue
+    }
+    $arg = $line.Substring(11)
+    $colonIdx = $arg.IndexOf(':')
+    [int]$minFrameMs = 0
+    $b64 = $arg
+    if ($colonIdx -gt 0) {
+      [void][int]::TryParse($arg.Substring(0, $colonIdx), [ref]$minFrameMs)
+      $b64 = $arg.Substring($colonIdx + 1)
+    }
+    $sentCount = [UmbraNativeHid]::WriteFrameBatchBase64($b64, $minFrameMs)
+    if ($sentCount -ge 0) {
+      Write-Output "OK:FRAME:$sentCount"
+    } else {
+      Write-Output "ERR:WRITE_FAIL"
+    }
   } elseif ($line.StartsWith("FRAME:")) {
     if (-not [UmbraNativeHid]::IsOpen()) {
       Write-Output "ERR:NOT_OPEN"
