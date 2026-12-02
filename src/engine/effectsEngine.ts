@@ -1,5 +1,8 @@
 import {
+  ALL_EFFECT_TYPES,
+  Ch55xHeaderAdapterConfig,
   ChannelOrder,
+  DEFAULT_CH55X_ADAPTER,
   EffectType,
   FanModelPreset,
   FAN_MODEL_LED_COUNTS,
@@ -17,6 +20,7 @@ export interface EngineStateParams {
   unlockFullPower: boolean;
   channelOrder: ChannelOrder;
   timestampMs: number;
+  reverseDirection?: boolean;
   audioLevels?: { bass: number; mid: number; treble: number };
   screenZoneColors?: RGBColor[];
   cpuTempCelsius?: number;
@@ -82,6 +86,199 @@ export function reorderPortsById(
  */
 export function sortPortsByPhysicalId(ports: PortConfig[]): PortConfig[] {
   return [...ports].sort((a, b) => a.portId - b.portId);
+}
+
+export interface PersistedStudioState {
+  ports: PortConfig[];
+  activeEffect: EffectType;
+  primaryColorHex: string;
+  secondaryColorHex: string;
+  speed: number;
+  brightnessPercent: number;
+  unlockFullPower: boolean;
+  channelOrder: ChannelOrder;
+  fpsTarget: 30 | 60;
+  engineRunning: boolean;
+  panicBlackoutActive: boolean;
+  keepAliveOnSleep: boolean;
+  keepRunningOnClose: boolean;
+  reverseDirection: boolean;
+  bpm: number;
+  cpuTemp: number;
+  gpuTemp: number;
+  adapterConfig: Ch55xHeaderAdapterConfig;
+  updatedAt: number;
+}
+
+export function createDefaultPersistedState(): PersistedStudioState {
+  return {
+    ports: createDefaultPorts(),
+    activeEffect: 'Rainbow',
+    primaryColorHex: '#00F5D4',
+    secondaryColorHex: '#38BDF8',
+    speed: 50,
+    brightnessPercent: 70,
+    unlockFullPower: false,
+    channelOrder: 'RGB',
+    fpsTarget: 60,
+    engineRunning: true,
+    panicBlackoutActive: false,
+    keepAliveOnSleep: true,
+    keepRunningOnClose: true,
+    reverseDirection: false,
+    bpm: 124,
+    cpuTemp: 48,
+    gpuTemp: 58,
+    adapterConfig: { ...DEFAULT_CH55X_ADAPTER },
+    updatedAt: 0,
+  };
+}
+
+/**
+ * Validates and preserves custom port ordering from saved JSON while filling missing fields safely.
+ */
+export function normalizePortList(
+  rawPorts: unknown,
+  fallbackPorts: PortConfig[] = createDefaultPorts()
+): PortConfig[] {
+  if (!Array.isArray(rawPorts) || rawPorts.length !== 10) {
+    return fallbackPorts;
+  }
+  const seenIds = new Set<number>();
+  const normalized: PortConfig[] = [];
+  for (const item of rawPorts) {
+    if (!item || typeof item !== 'object') return fallbackPorts;
+    const raw = item as Partial<PortConfig>;
+    const portId = Number(raw.portId);
+    if (!Number.isInteger(portId) || portId < 1 || portId > 10 || seenIds.has(portId)) {
+      return fallbackPorts;
+    }
+    seenIds.add(portId);
+    const fb = fallbackPorts.find((p) => p.portId === portId) || createDefaultPorts()[portId - 1];
+    normalized.push({
+      portId,
+      name: typeof raw.name === 'string' && raw.name.trim() ? raw.name : fb.name,
+      model:
+        raw.model === 'Jonsbo ZA-120' ||
+        raw.model === 'Jonsbo ZA-360' ||
+        raw.model === 'ARGB Strip' ||
+        raw.model === 'Custom'
+          ? raw.model
+          : fb.model,
+      ledCount:
+        typeof raw.ledCount === 'number' && Number.isFinite(raw.ledCount)
+          ? Math.max(0, Math.min(255, Math.round(raw.ledCount)))
+          : fb.ledCount,
+      enabled: typeof raw.enabled === 'boolean' ? raw.enabled : fb.enabled,
+      routingMode:
+        raw.routingMode === 'Sync' || raw.routingMode === 'Async' || raw.routingMode === 'Merge'
+          ? raw.routingMode
+          : fb.routingMode,
+      effectOverride:
+        raw.effectOverride && (ALL_EFFECT_TYPES as readonly string[]).includes(raw.effectOverride)
+          ? raw.effectOverride
+          : undefined,
+      customColor: typeof raw.customColor === 'string' ? raw.customColor : fb.customColor,
+      reversed: typeof raw.reversed === 'boolean' ? raw.reversed : Boolean(fb.reversed),
+    });
+  }
+  return normalized;
+}
+
+/**
+ * Merges a partial untrusted JSON payload into a valid PersistedStudioState without losing fields.
+ */
+export function sanitizePersistedState(
+  raw: unknown,
+  base: PersistedStudioState = createDefaultPersistedState()
+): PersistedStudioState {
+  if (!raw || typeof raw !== 'object') return base;
+  const r = raw as Partial<PersistedStudioState>;
+  const adapterRaw =
+    r.adapterConfig && typeof r.adapterConfig === 'object' ? r.adapterConfig : undefined;
+
+  return {
+    ports: normalizePortList(r.ports, base.ports),
+    activeEffect:
+      r.activeEffect && (ALL_EFFECT_TYPES as readonly string[]).includes(r.activeEffect)
+        ? r.activeEffect
+        : base.activeEffect,
+    primaryColorHex: typeof r.primaryColorHex === 'string' ? r.primaryColorHex : base.primaryColorHex,
+    secondaryColorHex:
+      typeof r.secondaryColorHex === 'string' ? r.secondaryColorHex : base.secondaryColorHex,
+    speed:
+      typeof r.speed === 'number' && Number.isFinite(r.speed)
+        ? Math.max(1, Math.min(100, Math.round(r.speed)))
+        : base.speed,
+    brightnessPercent:
+      typeof r.brightnessPercent === 'number' && Number.isFinite(r.brightnessPercent)
+        ? Math.max(5, Math.min(100, Math.round(r.brightnessPercent)))
+        : base.brightnessPercent,
+    unlockFullPower:
+      typeof r.unlockFullPower === 'boolean' ? r.unlockFullPower : base.unlockFullPower,
+    channelOrder:
+      r.channelOrder === 'GRB' || r.channelOrder === 'RGB' ? r.channelOrder : base.channelOrder,
+    fpsTarget: r.fpsTarget === 30 || r.fpsTarget === 60 ? r.fpsTarget : base.fpsTarget,
+    engineRunning: typeof r.engineRunning === 'boolean' ? r.engineRunning : base.engineRunning,
+    panicBlackoutActive:
+      typeof r.panicBlackoutActive === 'boolean'
+        ? r.panicBlackoutActive
+        : base.panicBlackoutActive,
+    keepAliveOnSleep:
+      typeof r.keepAliveOnSleep === 'boolean' ? r.keepAliveOnSleep : base.keepAliveOnSleep,
+    keepRunningOnClose:
+      typeof r.keepRunningOnClose === 'boolean'
+        ? r.keepRunningOnClose
+        : base.keepRunningOnClose,
+    reverseDirection:
+      typeof r.reverseDirection === 'boolean'
+        ? r.reverseDirection
+        : base.reverseDirection,
+    bpm:
+      typeof r.bpm === 'number' && Number.isFinite(r.bpm)
+        ? Math.max(60, Math.min(200, Math.round(r.bpm)))
+        : base.bpm,
+    cpuTemp:
+      typeof r.cpuTemp === 'number' && Number.isFinite(r.cpuTemp)
+        ? Math.round(r.cpuTemp)
+        : base.cpuTemp,
+    gpuTemp:
+      typeof r.gpuTemp === 'number' && Number.isFinite(r.gpuTemp)
+        ? Math.round(r.gpuTemp)
+        : base.gpuTemp,
+    adapterConfig: adapterRaw
+      ? {
+          reportId:
+            typeof adapterRaw.reportId === 'number' ? adapterRaw.reportId & 0xff : base.adapterConfig.reportId,
+          magicByte1:
+            typeof adapterRaw.magicByte1 === 'number' ? adapterRaw.magicByte1 & 0xff : base.adapterConfig.magicByte1,
+          opcodeByte2:
+            typeof adapterRaw.opcodeByte2 === 'number' ? adapterRaw.opcodeByte2 & 0xff : base.adapterConfig.opcodeByte2,
+          padByte:
+            typeof adapterRaw.padByte === 'number' ? adapterRaw.padByte & 0xff : base.adapterConfig.padByte,
+          appendXorChecksum:
+            typeof adapterRaw.appendXorChecksum === 'boolean'
+              ? adapterRaw.appendXorChecksum
+              : base.adapterConfig.appendXorChecksum,
+        }
+      : base.adapterConfig,
+    updatedAt:
+      typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt) ? r.updatedAt : base.updatedAt,
+  };
+}
+
+/**
+ * Resolves which state wins on reconnect after reboot or browser restart.
+ * Disk-persisted server state takes precedence when browser storage is missing or older.
+ */
+export function selectPreferredPersistedState(
+  localState: PersistedStudioState | null,
+  serverState: PersistedStudioState | null,
+  serverHasPersisted: boolean
+): PersistedStudioState | null {
+  if (!serverHasPersisted || !serverState) return localState;
+  if (!localState) return serverState;
+  return serverState.updatedAt >= localState.updatedAt ? serverState : localState;
 }
 
 /**
@@ -176,12 +373,9 @@ function deterministicHash01(seed: number): number {
 interface EffectPixelInput {
   effect: EffectType;
   portId: number;
-  portLedCount: number;
   ledIndex: number;
   globalLedIndex: number;
-  isMerged: boolean;
-  fanIndex: number;
-  totalSequentialFans: number;
+  chainLedCount: number;
   normalizedPos: number;
   timeSec: number;
   portPhaseShift: number;
@@ -195,12 +389,9 @@ function renderEffectPixel(input: EffectPixelInput): RGBColor {
   const {
     effect,
     portId,
-    portLedCount,
     ledIndex,
     globalLedIndex,
-    isMerged,
-    fanIndex,
-    totalSequentialFans,
+    chainLedCount,
     normalizedPos,
     timeSec,
     portPhaseShift,
@@ -232,11 +423,20 @@ function renderEffectPixel(input: EffectPixelInput): RGBColor {
     }
 
     case 'Meteor': {
-      const tailLen = 0.35;
-      const headPos = (((timeSec * 0.65 + portPhaseShift * 0.25) % 1) + 1) % 1;
+      // Crisp, decisive meteor: tight bright head + short exponential tail with hard cutoff to black
+      const tailLen = Math.min(0.24, Math.max(0.09, 18 / Math.max(16, chainLedCount)));
+      const headCoreLen = tailLen * 0.28;
+      const headPos = (((timeSec * 0.95 + portPhaseShift * 0.25) % 1) + 1) % 1;
       const dist = (((headPos - normalizedPos) % 1) + 1) % 1;
+      if (dist <= headCoreLen) {
+        return baseColor;
+      }
       if (dist <= tailLen) {
-        const intensity = Math.pow(1 - dist / tailLen, 2.2);
+        const tailProgress = (dist - headCoreLen) / (tailLen - headCoreLen);
+        const intensity = Math.pow(1 - tailProgress, 2.6);
+        if (intensity < 0.14) {
+          return { r: 0, g: 0, b: 0 };
+        }
         return scaleColor(lerpColor(secondaryRgb, baseColor, intensity), intensity);
       }
       return { r: 0, g: 0, b: 0 };
@@ -287,67 +487,6 @@ function renderEffectPixel(input: EffectPixelInput): RGBColor {
         return lerpColor(deepEmber, flameOrange, heat / 0.55);
       }
       return lerpColor(flameOrange, brightGold, (heat - 0.55) / 0.45);
-    }
-
-    case 'BaoDaiGia': {
-      // Mix of fast flashing runner + crisp strobe pops; all other LEDs strictly OFF (0,0,0)
-      const headPos = (((timeSec * 0.85 + portPhaseShift * 0.3) % 1) + 1) % 1;
-      const dist = (((headPos - normalizedPos) % 1) + 1) % 1;
-      if (dist <= 0.14) {
-        const flashGate = Math.sin(timeSec * 18 + portPhaseShift) > -0.25 ? 1 : 0.25;
-        const tailFade = (1 - dist / 0.14) * flashGate;
-        return scaleColor(baseColor, Math.max(0.2, tailFade));
-      }
-
-      const tickRate = timeSec * 7;
-      const slot = Math.floor(tickRate);
-      const flashPhase = tickRate - slot;
-      if (flashPhase < 0.45) {
-        const h = deterministicHash01(portId * 193 + ledIndex * 53 + slot * 733);
-        if (h > 0.86) {
-          return scaleColor(secondaryRgb, 1 - flashPhase / 0.45);
-        }
-      }
-      return { r: 0, g: 0, b: 0 };
-    }
-
-    case 'FanRingChase': {
-      // Per-fan circular chasing arc (16 LEDs per Jonsbo ZA fan ring)
-      const ringSize = !isMerged && portLedCount < 16 ? portLedCount : 16;
-      const idxInRing = isMerged ? globalLedIndex % ringSize : ledIndex % ringSize;
-      const ringPos = idxInRing / ringSize;
-      const headPos = (((timeSec * 1.15 + portPhaseShift * 0.25) % 1) + 1) % 1;
-      const dist = (((headPos - ringPos) % 1) + 1) % 1;
-      const arcLen = 0.375; // ~6 LEDs chasing arc per 16-LED fan ring
-      if (dist <= arcLen) {
-        const t = dist / arcLen;
-        const arcColor = lerpColor(baseColor, secondaryRgb, t);
-        return scaleColor(arcColor, Math.pow(1 - t * 0.85, 1.4));
-      }
-      return { r: 0, g: 0, b: 0 };
-    }
-
-    case 'SequentialFanChase': {
-      // Runs chasing arc sequentially one fan after another across all fans, then loops back to fan #1
-      const totalFans = Math.max(1, totalSequentialFans);
-      const progress = (((timeSec * 0.9 + portPhaseShift * 0.5) % totalFans) + totalFans) % totalFans;
-      const activeFan = Math.floor(progress);
-      if (fanIndex !== activeFan) {
-        return { r: 0, g: 0, b: 0 };
-      }
-
-      const fanStartLed = Math.floor(ledIndex / 16) * 16;
-      const fanRingSize = Math.max(1, Math.min(16, portLedCount - fanStartLed));
-      const ringPos = (ledIndex - fanStartLed) / fanRingSize;
-      const headPos = progress - activeFan; // 0..1 revolution within the active fan
-      const dist = (((headPos - ringPos) % 1) + 1) % 1;
-      const arcLen = 0.4;
-      if (dist <= arcLen) {
-        const t = dist / arcLen;
-        const arcColor = lerpColor(baseColor, secondaryRgb, t);
-        return scaleColor(arcColor, Math.pow(1 - t * 0.85, 1.3));
-      }
-      return { r: 0, g: 0, b: 0 };
     }
 
     case 'MusicSync': {
@@ -408,20 +547,18 @@ export function renderAllPortsFrame(
   const speedFactor = Math.max(0.15, params.speed / 25);
   const timeSec = (params.timestampMs / 1000) * speedFactor;
 
-  const mergePorts = ports.filter((p) => p.enabled && p.routingMode === 'Merge');
+  const mergePorts = ports.filter(
+    (p) => p.enabled && p.routingMode === 'Merge' && p.ledCount > 0
+  );
   const totalMergedLeds = mergePorts.reduce((acc, p) => acc + p.ledCount, 0) || 1;
   let mergedOffset = 0;
 
-  const sharedSeqPorts = ports.filter((p) => p.enabled && p.routingMode !== 'Async');
-  const totalSharedFans =
-    sharedSeqPorts.reduce(
-      (acc, p) => acc + Math.max(1, Math.ceil(Math.max(1, p.ledCount) / 16)),
-      0
-    ) || 1;
-  let sharedFanOffset = 0;
-
   for (const port of ports) {
-    const count = Math.max(1, port.ledCount);
+    const count = Math.max(0, Math.round(port.ledCount));
+    if (count === 0) {
+      result[port.portId] = [];
+      continue;
+    }
     if (!port.enabled) {
       result[port.portId] = Array.from({ length: count }, () => ({ r: 0, g: 0, b: 0 }));
       continue;
@@ -436,28 +573,33 @@ export function renderAllPortsFrame(
       port.routingMode === 'Async' ? hexToRgb(port.customColor) : primaryRgb;
 
     const isAsync = port.routingMode === 'Async';
+    const isMerged = port.routingMode === 'Merge';
     const portPhaseShift = isAsync ? port.portId * 0.65 : 0;
-    const fansInPort = Math.max(1, Math.ceil(count / 16));
+    const globalReversed = Boolean(params.reverseDirection);
+    const portReversed = Boolean(port.reversed);
     const leds: RGBColor[] = [];
 
     for (let i = 0; i < count; i++) {
-      const isMerged = port.routingMode === 'Merge';
+      const localIdx = portReversed ? count - 1 - i : i;
+      const mergedLinearIdx = mergedOffset + localIdx;
+      const effectiveGlobalIdx = isMerged
+        ? globalReversed
+          ? totalMergedLeds - 1 - mergedLinearIdx
+          : mergedLinearIdx
+        : globalReversed
+        ? count - 1 - localIdx
+        : localIdx;
       const normalizedPos = isMerged
-        ? (mergedOffset + i) / totalMergedLeds
-        : i / count;
+        ? effectiveGlobalIdx / totalMergedLeds
+        : effectiveGlobalIdx / count;
 
       leds.push(
         renderEffectPixel({
           effect: activeEffect,
           portId: port.portId,
-          portLedCount: count,
-          ledIndex: i,
-          globalLedIndex: isMerged ? mergedOffset + i : i,
-          isMerged,
-          fanIndex: isAsync
-            ? Math.floor(i / 16)
-            : sharedFanOffset + Math.floor(i / 16),
-          totalSequentialFans: isAsync ? fansInPort : totalSharedFans,
+          ledIndex: localIdx,
+          globalLedIndex: effectiveGlobalIdx,
+          chainLedCount: isMerged ? totalMergedLeds : count,
           normalizedPos,
           timeSec,
           portPhaseShift,
@@ -471,9 +613,6 @@ export function renderAllPortsFrame(
 
     if (port.routingMode === 'Merge') {
       mergedOffset += count;
-    }
-    if (!isAsync) {
-      sharedFanOffset += fansInPort;
     }
 
     result[port.portId] = leds;

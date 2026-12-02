@@ -1,7 +1,10 @@
 /// <reference types="node" />
 import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
+import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Plugin } from 'vite';
 import {
   buildUmbraDirectRgbPackets,
@@ -14,26 +17,15 @@ import {
   UMBRA_TARGET_WRITES_PER_SEC,
   UmbraTopologyRecord,
 } from '../src/hid/asiahorseProtocol';
-import { createDefaultPorts, renderAllPortsFrame } from '../src/engine/effectsEngine';
+import {
+  createDefaultPersistedState,
+  PersistedStudioState,
+  renderAllPortsFrame,
+  sanitizePersistedState,
+} from '../src/engine/effectsEngine';
 
-export interface BridgeEngineState {
-  ports: PortConfig[];
-  activeEffect: EffectType;
-  primaryColorHex: string;
-  secondaryColorHex: string;
-  speed: number;
-  brightnessPercent: number;
-  unlockFullPower: boolean;
-  channelOrder: ChannelOrder;
-  fpsTarget: 30 | 60;
-  engineRunning: boolean;
-  panicBlackoutActive: boolean;
-  keepAliveOnSleep: boolean;
+export interface BridgeEngineState extends PersistedStudioState {
   isTabVisible: boolean;
-  bpm: number;
-  cpuTemp: number;
-  gpuTemp: number;
-  reportId: number;
   audioLevels?: { bass: number; mid: number; treble: number };
   screenZoneColors?: RGBColor[];
 }
@@ -47,6 +39,32 @@ export interface BridgeStatusPayload {
   detectedTopology: UmbraTopologyRecord[] | null;
   packetsSent: number;
   lastError: string | null;
+  hasPersistedState: boolean;
+  startupEnabled: boolean;
+  stateFilePath: string;
+}
+
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PROJECT_ROOT = path.resolve(THIS_DIR, '..');
+
+export function getStateStoragePath(): string {
+  const localAppData =
+    process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  return path.join(localAppData, 'UmbraRgbStudio', 'state.json');
+}
+
+export function getStartupVbsPath(): string {
+  const appData =
+    process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+  return path.join(
+    appData,
+    'Microsoft',
+    'Windows',
+    'Start Menu',
+    'Programs',
+    'Startup',
+    'UmbraRgbStudio.vbs'
+  );
 }
 
 function sampleSyntheticAudio(timestampMs: number, bpm: number) {
@@ -91,7 +109,31 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   });
 }
 
-class NativeHidService {
+function extractPersistedSlice(state: BridgeEngineState): PersistedStudioState {
+  return {
+    ports: state.ports,
+    activeEffect: state.activeEffect,
+    primaryColorHex: state.primaryColorHex,
+    secondaryColorHex: state.secondaryColorHex,
+    speed: state.speed,
+    brightnessPercent: state.brightnessPercent,
+    unlockFullPower: state.unlockFullPower,
+    channelOrder: state.channelOrder,
+    fpsTarget: state.fpsTarget,
+    engineRunning: state.engineRunning,
+    panicBlackoutActive: state.panicBlackoutActive,
+    keepAliveOnSleep: state.keepAliveOnSleep,
+    keepRunningOnClose: state.keepRunningOnClose,
+    reverseDirection: state.reverseDirection,
+    bpm: state.bpm,
+    cpuTemp: state.cpuTemp,
+    gpuTemp: state.gpuTemp,
+    adapterConfig: state.adapterConfig,
+    updatedAt: state.updatedAt,
+  };
+}
+
+export class NativeHidService {
   private worker: ChildProcessWithoutNullStreams | null = null;
   private workerReady = false;
   private lineBuffer = '';
@@ -102,44 +144,142 @@ class NativeHidService {
   private clients = new Set<ServerResponse>();
   private shutdownTimer: NodeJS.Timeout | null = null;
   private streamTimer: NodeJS.Timeout | null = null;
+  private autoReconnectTimer: NodeJS.Timeout | null = null;
+  private saveTimer: NodeJS.Timeout | null = null;
   private streamInFlight = false;
   private lastStreamAt = 0;
   private lastReconnectAt = 0;
   private startTimeMs = Date.now();
   private userDisconnected = false;
+  private hasPersistedState = false;
+  private readonly statePath = getStateStoragePath();
+  private readonly startupVbsPath = getStartupVbsPath();
 
-  private status: BridgeStatusPayload = {
-    available: true,
-    connected: false,
-    productId: 0xfe04,
-    firmwareVersion: null,
-    modelCode: null,
-    detectedTopology: null,
-    packetsSent: 0,
-    lastError: null,
-  };
+  private status: BridgeStatusPayload;
+  private state: BridgeEngineState;
 
-  private state: BridgeEngineState = {
-    ports: createDefaultPorts(),
-    activeEffect: 'Rainbow',
-    primaryColorHex: '#00F5D4',
-    secondaryColorHex: '#38BDF8',
-    speed: 50,
-    brightnessPercent: 70,
-    unlockFullPower: false,
-    channelOrder: 'RGB',
-    fpsTarget: 60,
-    engineRunning: true,
-    panicBlackoutActive: false,
-    keepAliveOnSleep: true,
-    isTabVisible: true,
-    bpm: 124,
-    cpuTemp: 48,
-    gpuTemp: 58,
-    reportId: 0x00,
-  };
+  constructor(private readonly scriptPath: string) {
+    const loaded = this.loadStateFromDisk();
+    this.state = {
+      ...loaded.state,
+      isTabVisible: true,
+    };
+    this.hasPersistedState = loaded.hasPersistedState;
+    this.status = {
+      available: true,
+      connected: false,
+      productId: 0xfe04,
+      firmwareVersion: null,
+      modelCode: null,
+      detectedTopology: null,
+      packetsSent: 0,
+      lastError: null,
+      hasPersistedState: this.hasPersistedState,
+      startupEnabled: this.checkStartupEnabled(),
+      stateFilePath: this.statePath,
+    };
 
-  constructor(private readonly scriptPath: string) {}
+    if (this.state.keepRunningOnClose) {
+      void this.connect();
+      this.ensureStreamLoop();
+    }
+    this.startAutoReconnectLoop();
+  }
+
+  private loadStateFromDisk(): {
+    state: PersistedStudioState;
+    hasPersistedState: boolean;
+  } {
+    try {
+      if (fs.existsSync(this.statePath)) {
+        const rawText = fs.readFileSync(this.statePath, 'utf8');
+        if (rawText.trim()) {
+          const parsed = JSON.parse(rawText) as unknown;
+          return {
+            state: sanitizePersistedState(parsed, createDefaultPersistedState()),
+            hasPersistedState: true,
+          };
+        }
+      }
+    } catch {
+      // Ignore corrupt/unreadable state file and fall back to defaults
+    }
+    return {
+      state: createDefaultPersistedState(),
+      hasPersistedState: false,
+    };
+  }
+
+  private writeStateToDiskNow(): void {
+    try {
+      const dir = path.dirname(this.statePath);
+      fs.mkdirSync(dir, { recursive: true });
+      const tmpPath = `${this.statePath}.tmp`;
+      const payload = JSON.stringify(extractPersistedSlice(this.state), null, 2);
+      fs.writeFileSync(tmpPath, payload, 'utf8');
+      fs.renameSync(tmpPath, this.statePath);
+    } catch {
+      // Ignore disk write errors inside restricted test environments
+    }
+  }
+
+  private schedulePersistState(): void {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+    }
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      this.writeStateToDiskNow();
+    }, 150);
+  }
+
+  private checkStartupEnabled(): boolean {
+    try {
+      return fs.existsSync(this.startupVbsPath);
+    } catch {
+      return false;
+    }
+  }
+
+  public setStartupEnabled(enabled: boolean): BridgeStatusPayload {
+    try {
+      if (enabled) {
+        const startupDir = path.dirname(this.startupVbsPath);
+        fs.mkdirSync(startupDir, { recursive: true });
+        const nodeExe = process.execPath;
+        const tsxCli = path.join(PROJECT_ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+        const serverEntry = path.join(THIS_DIR, 'standaloneServer.ts');
+        const cmdLine = `""${nodeExe}"" ""${tsxCli}"" ""${serverEntry}""`;
+        const vbsContent = [
+          'Set WshShell = CreateObject("WScript.Shell")',
+          `WshShell.CurrentDirectory = "${PROJECT_ROOT}"`,
+          `WshShell.Run "${cmdLine}", 0, False`,
+          '',
+        ].join('\r\n');
+        fs.writeFileSync(this.startupVbsPath, vbsContent, 'utf8');
+      } else if (fs.existsSync(this.startupVbsPath)) {
+        fs.unlinkSync(this.startupVbsPath);
+      }
+    } catch (err) {
+      this.status.lastError =
+        err instanceof Error ? err.message : 'Không thể cập nhật thư mục Startup Windows';
+    }
+    this.status.startupEnabled = this.checkStartupEnabled();
+    this.broadcastStatus();
+    return this.getStatus();
+  }
+
+  private startAutoReconnectLoop(): void {
+    if (this.autoReconnectTimer) return;
+    this.autoReconnectTimer = setInterval(() => {
+      if (this.status.connected || this.userDisconnected) return;
+      if (this.clients.size === 0 && !this.state.keepRunningOnClose) return;
+      const now = Date.now();
+      if (now - this.lastReconnectAt < 4500) return;
+      this.lastReconnectAt = now;
+      void this.connect();
+    }, 2500);
+  }
 
   private ensureWorker(): Promise<void> {
     if (this.worker && this.workerReady) {
@@ -323,6 +463,10 @@ class NativeHidService {
 
   public async sendPanicOff(active: boolean): Promise<BridgeStatusPayload> {
     this.state.panicBlackoutActive = active;
+    this.state.updatedAt = Date.now();
+    this.hasPersistedState = true;
+    this.status.hasPersistedState = true;
+    this.schedulePersistState();
     if (this.status.connected && active) {
       try {
         const zeroPackets = buildUmbraDirectRgbPackets({
@@ -331,7 +475,7 @@ class NativeHidService {
           channelOrder: this.state.channelOrder,
           brightnessPercent: 0,
           unlockFullPower: false,
-          reportId: this.state.reportId,
+          reportId: this.state.adapterConfig.reportId,
           forceZeroAll: true,
         });
         if (zeroPackets.length > 0) {
@@ -351,8 +495,106 @@ class NativeHidService {
     return this.getStatus();
   }
 
-  public updateState(patch: Partial<BridgeEngineState>): void {
-    this.state = { ...this.state, ...patch };
+  public getPersistedStateSnapshot(): {
+    hasPersistedState: boolean;
+    state: PersistedStudioState;
+  } {
+    return {
+      hasPersistedState: this.hasPersistedState,
+      state: extractPersistedSlice(this.state),
+    };
+  }
+
+  public resetSavedState(): {
+    hasPersistedState: boolean;
+    state: PersistedStudioState;
+    status: BridgeStatusPayload;
+  } {
+    const defaults = createDefaultPersistedState();
+    this.state = {
+      ...defaults,
+      isTabVisible: this.state.isTabVisible,
+    };
+    this.hasPersistedState = false;
+    this.status.hasPersistedState = false;
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    try {
+      if (fs.existsSync(this.statePath)) {
+        fs.unlinkSync(this.statePath);
+      }
+    } catch {
+      // Ignore delete error
+    }
+    this.broadcastStatus();
+    return {
+      hasPersistedState: false,
+      state: defaults,
+      status: this.getStatus(),
+    };
+  }
+
+  public updateState(patch: Record<string, unknown>): void {
+    const hasConfigChange =
+      patch.ports !== undefined ||
+      patch.activeEffect !== undefined ||
+      patch.primaryColorHex !== undefined ||
+      patch.secondaryColorHex !== undefined ||
+      patch.speed !== undefined ||
+      patch.brightnessPercent !== undefined ||
+      patch.unlockFullPower !== undefined ||
+      patch.channelOrder !== undefined ||
+      patch.fpsTarget !== undefined ||
+      patch.engineRunning !== undefined ||
+      patch.panicBlackoutActive !== undefined ||
+      patch.keepAliveOnSleep !== undefined ||
+      patch.keepRunningOnClose !== undefined ||
+      patch.reverseDirection !== undefined ||
+      patch.bpm !== undefined ||
+      patch.cpuTemp !== undefined ||
+      patch.gpuTemp !== undefined ||
+      patch.adapterConfig !== undefined ||
+      patch.reportId !== undefined;
+
+    if (hasConfigChange) {
+      const normalizedPatch: Record<string, unknown> = { ...patch };
+      if (typeof patch.reportId === 'number' && !patch.adapterConfig) {
+        normalizedPatch.adapterConfig = {
+          ...this.state.adapterConfig,
+          reportId: patch.reportId & 0xff,
+        };
+      }
+      const nextPersisted = sanitizePersistedState(
+        {
+          ...normalizedPatch,
+          updatedAt:
+            typeof patch.updatedAt === 'number' && patch.updatedAt > 0
+              ? patch.updatedAt
+              : Date.now(),
+        },
+        extractPersistedSlice(this.state)
+      );
+      this.state = {
+        ...this.state,
+        ...nextPersisted,
+      };
+      this.hasPersistedState = true;
+      this.status.hasPersistedState = true;
+      this.schedulePersistState();
+    }
+
+    if (typeof patch.isTabVisible === 'boolean') {
+      this.state.isTabVisible = patch.isTabVisible;
+    }
+    if (patch.audioLevels && typeof patch.audioLevels === 'object') {
+      this.state.audioLevels = patch.audioLevels as BridgeEngineState['audioLevels'];
+    }
+    if (Array.isArray(patch.screenZoneColors)) {
+      this.state.screenZoneColors = patch.screenZoneColors as RGBColor[];
+    }
+
     if (!this.status.connected && !this.userDisconnected && this.clients.size > 0) {
       const now = Date.now();
       if (now - this.lastReconnectAt > 3000) {
@@ -364,7 +606,10 @@ class NativeHidService {
   }
 
   public getStatus(): BridgeStatusPayload {
-    return { ...this.status };
+    return {
+      ...this.status,
+      startupEnabled: this.checkStartupEnabled(),
+    };
   }
 
   public registerSseClient(res: ServerResponse): void {
@@ -378,7 +623,7 @@ class NativeHidService {
       'Cache-Control': 'no-cache',
       Connection: 'keep-alive',
     });
-    res.write(`data: ${JSON.stringify(this.status)}\n\n`);
+    res.write(`data: ${JSON.stringify(this.getStatus())}\n\n`);
 
     if (!this.status.connected && !this.userDisconnected) {
       void this.connect();
@@ -395,14 +640,14 @@ class NativeHidService {
   }
 
   private scheduleShutdownIfNoClients(): void {
-    if (this.clients.size > 0) return;
+    if (this.clients.size > 0 || this.state.keepRunningOnClose) return;
     if (this.shutdownTimer) {
       clearTimeout(this.shutdownTimer);
     }
-    // Wait 3s so an F5 reload keeps LEDs seamless, but closing browser shuts down LEDs completely
+    // Wait 3s so an F5 reload keeps LEDs seamless, but closing browser shuts down LEDs when keepRunningOnClose is OFF
     this.shutdownTimer = setTimeout(() => {
       this.shutdownTimer = null;
-      if (this.clients.size === 0) {
+      if (this.clients.size === 0 && !this.state.keepRunningOnClose) {
         void this.disconnect(true);
       }
     }, 3000);
@@ -410,7 +655,7 @@ class NativeHidService {
 
   private broadcastStatus(): void {
     if (this.clients.size === 0) return;
-    const msg = `data: ${JSON.stringify(this.status)}\n\n`;
+    const msg = `data: ${JSON.stringify(this.getStatus())}\n\n`;
     for (const client of this.clients) {
       try {
         client.write(msg);
@@ -428,15 +673,18 @@ class NativeHidService {
       if (this.streamInFlight) return;
       if (!this.status.connected) return;
       if (!this.state.engineRunning || this.state.panicBlackoutActive) return;
-      if (!this.state.keepAliveOnSleep && !this.state.isTabVisible) return;
+
+      const effectiveVisible =
+        this.clients.size === 0 ? true : this.state.isTabVisible;
+      if (!this.state.keepAliveOnSleep && !effectiveVisible) return;
 
       const elapsedMs = Date.now() - this.startTimeMs;
       const audioLevels =
-        this.state.isTabVisible && this.state.audioLevels
+        effectiveVisible && this.state.audioLevels
           ? this.state.audioLevels
           : sampleSyntheticAudio(elapsedMs, this.state.bpm);
       const screenZoneColors =
-        this.state.isTabVisible && this.state.screenZoneColors
+        effectiveVisible && this.state.screenZoneColors
           ? this.state.screenZoneColors
           : sampleSyntheticScreenZones(elapsedMs);
 
@@ -449,6 +697,7 @@ class NativeHidService {
         unlockFullPower: this.state.unlockFullPower,
         channelOrder: this.state.channelOrder,
         timestampMs: elapsedMs,
+        reverseDirection: this.state.reverseDirection,
         audioLevels,
         screenZoneColors,
         cpuTempCelsius: this.state.cpuTemp,
@@ -461,7 +710,7 @@ class NativeHidService {
         channelOrder: this.state.channelOrder,
         brightnessPercent: this.state.brightnessPercent,
         unlockFullPower: this.state.unlockFullPower,
-        reportId: this.state.reportId,
+        reportId: this.state.adapterConfig.reportId,
       });
       if (packets.length === 0) return;
 
@@ -485,7 +734,11 @@ class NativeHidService {
             this.status.lastError = null;
           } else {
             this.status.connected = false;
-            if (this.state.keepAliveOnSleep && !this.userDisconnected && now - this.lastReconnectAt > 2000) {
+            if (
+              (this.state.keepAliveOnSleep || this.state.keepRunningOnClose) &&
+              !this.userDisconnected &&
+              now - this.lastReconnectAt > 2000
+            ) {
               this.lastReconnectAt = now;
               void this.connect();
             }
@@ -513,9 +766,18 @@ class NativeHidService {
 
   public dispose(): void {
     this.stopStreamLoop();
+    if (this.autoReconnectTimer) {
+      clearInterval(this.autoReconnectTimer);
+      this.autoReconnectTimer = null;
+    }
     if (this.shutdownTimer) {
       clearTimeout(this.shutdownTimer);
       this.shutdownTimer = null;
+    }
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+      this.writeStateToDiskNow();
     }
     if (this.worker) {
       try {
@@ -529,6 +791,89 @@ class NativeHidService {
   }
 }
 
+export function createNativeHidMiddleware(service: NativeHidService) {
+  return async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    next: () => void
+  ): Promise<void> => {
+    const url = req.url?.split('?')[0];
+    if (!url || !url.startsWith('/api/hid/')) {
+      next();
+      return;
+    }
+
+    if (url === '/api/hid/events' && req.method === 'GET') {
+      service.registerSseClient(res);
+      return;
+    }
+
+    if (url === '/api/hid/status' && req.method === 'GET') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(service.getStatus()));
+      return;
+    }
+
+    if (url === '/api/hid/state' && req.method === 'GET') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(service.getPersistedStateSnapshot()));
+      return;
+    }
+
+    if (url === '/api/hid/state' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      service.updateState(body);
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          ok: true,
+          status: service.getStatus(),
+          state: service.getPersistedStateSnapshot().state,
+        })
+      );
+      return;
+    }
+
+    if (url === '/api/hid/stop' && req.method === 'POST') {
+      service.notifyBeaconStop();
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (url === '/api/hid/action' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const action = String(body.action || '');
+      let result: BridgeStatusPayload | undefined;
+      if (action === 'connect') {
+        result = await service.connect();
+      } else if (action === 'disconnect') {
+        result = await service.disconnect(true);
+      } else if (action === 'queryTopology') {
+        result = await service.queryTopology();
+      } else if (action === 'autoDetectLeds') {
+        result = await service.autoDetectLeds();
+      } else if (action === 'panicOff') {
+        result = await service.sendPanicOff(Boolean(body.active));
+      } else if (action === 'setStartup') {
+        result = service.setStartupEnabled(Boolean(body.enabled));
+      } else if (action === 'resetSavedState') {
+        result = service.resetSavedState().status;
+      }
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: true, status: result ?? service.getStatus() }));
+      return;
+    }
+
+    next();
+  };
+}
+
+export function createDefaultNativeHidService(): NativeHidService {
+  const scriptPath = path.resolve(THIS_DIR, 'winHidWorker.ps1');
+  return new NativeHidService(scriptPath);
+}
+
 export function nativeHidBridgePlugin(): Plugin {
   let service: NativeHidService | null = null;
 
@@ -536,66 +881,15 @@ export function nativeHidBridgePlugin(): Plugin {
     name: 'umbra-native-hid-bridge',
     apply: 'serve',
     configureServer(server) {
-      const scriptPath = path.resolve(__dirname, 'winHidWorker.ps1');
-      service = new NativeHidService(scriptPath);
+      service = createDefaultNativeHidService();
 
       server.httpServer?.on('close', () => {
         service?.dispose();
       });
 
-      server.middlewares.use(async (req, res, next) => {
-        const url = req.url?.split('?')[0];
-        if (!url || !url.startsWith('/api/hid/')) {
-          return next();
-        }
-
-        if (url === '/api/hid/events' && req.method === 'GET') {
-          service?.registerSseClient(res);
-          return;
-        }
-
-        if (url === '/api/hid/status' && req.method === 'GET') {
-          res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify(service?.getStatus()));
-          return;
-        }
-
-        if (url === '/api/hid/state' && req.method === 'POST') {
-          const body = await readJsonBody(req);
-          service?.updateState(body as Partial<BridgeEngineState>);
-          res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify({ ok: true, status: service?.getStatus() }));
-          return;
-        }
-
-        if (url === '/api/hid/stop' && req.method === 'POST') {
-          service?.notifyBeaconStop();
-          res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify({ ok: true }));
-          return;
-        }
-
-        if (url === '/api/hid/action' && req.method === 'POST') {
-          const body = await readJsonBody(req);
-          const action = String(body.action || '');
-          let result: BridgeStatusPayload | undefined;
-          if (action === 'connect') {
-            result = await service?.connect();
-          } else if (action === 'disconnect') {
-            result = await service?.disconnect(true);
-          } else if (action === 'queryTopology') {
-            result = await service?.queryTopology();
-          } else if (action === 'autoDetectLeds') {
-            result = await service?.autoDetectLeds();
-          } else if (action === 'panicOff') {
-            result = await service?.sendPanicOff(Boolean(body.active));
-          }
-          res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify({ ok: true, status: result ?? service?.getStatus() }));
-          return;
-        }
-
-        next();
+      const middleware = createNativeHidMiddleware(service);
+      server.middlewares.use((req, res, next) => {
+        void middleware(req, res, next);
       });
     },
   };

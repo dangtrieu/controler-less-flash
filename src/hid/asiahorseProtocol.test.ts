@@ -24,9 +24,12 @@ import {
   UMBRA_CMD_TOPOLOGY,
 } from './asiahorseProtocol';
 import {
+  createDefaultPersistedState,
   createDefaultPorts,
   renderAllPortsFrame,
   reorderPortsById,
+  sanitizePersistedState,
+  selectPreferredPersistedState,
   sortPortsByPhysicalId,
   temperatureToThermalColor,
 } from '../engine/effectsEngine';
@@ -243,9 +246,6 @@ test('All 12 lighting effects produce distinct, valid RGB frames and respond acc
     'Scanner',
     'Sparkle',
     'Fire',
-    'BaoDaiGia',
-    'FanRingChase',
-    'SequentialFanChase',
   ];
 
   for (const effect of ALL_EFFECT_TYPES) {
@@ -366,58 +366,6 @@ test('Async effectOverride, Merge continuity, and 0x88 Direct RGB packet output 
   assert.equal(packets[1].payload[63], computeAdditiveChecksum(packets[1].payload, 63));
 });
 
-test('BaoDaiGia effect keeps non-chasing/non-flashing LEDs strictly off (0,0,0) while active LEDs light up', () => {
-  const ports = createDefaultPorts().map((p, idx) => ({
-    ...p,
-    enabled: idx === 0,
-    ledCount: 48,
-  }));
-
-  const frame = renderAllPortsFrame(ports, {
-    effect: 'BaoDaiGia',
-    primaryColorHex: '#FFAA00',
-    secondaryColorHex: '#00F5D4',
-    speed: 50,
-    brightnessPercent: 70,
-    unlockFullPower: false,
-    channelOrder: 'RGB',
-    timestampMs: 320,
-  });
-
-  const leds = frame[1];
-  const offCount = leds.filter((c) => c.r === 0 && c.g === 0 && c.b === 0).length;
-  const litCount = leds.length - offCount;
-  assert.ok(litCount > 0 && litCount < 20, `Expected sparse lit chase/flash LEDs, got ${litCount}`);
-  assert.ok(offCount > 28, `Expected majority of other LEDs strictly off, got ${offCount}`);
-});
-
-test('FanRingChase rotates an identical 16-LED circular chasing arc on each fan of a 48-LED port', () => {
-  const ports = createDefaultPorts().map((p, idx) => ({
-    ...p,
-    enabled: idx === 0,
-    ledCount: 48, // 3 x 16-LED fans (Jonsbo ZA-360)
-  }));
-
-  const frameA = renderAllPortsFrame(ports, {
-    effect: 'FanRingChase',
-    primaryColorHex: '#00F5D4',
-    secondaryColorHex: '#38BDF8',
-    speed: 50,
-    brightnessPercent: 70,
-    unlockFullPower: false,
-    channelOrder: 'RGB',
-    timestampMs: 200,
-  });
-
-  const leds = frameA[1];
-  // Fan 1 (0..15), Fan 2 (16..31), Fan 3 (32..47) each rotate identically
-  assert.deepEqual(leds.slice(0, 16), leds.slice(16, 32));
-  assert.deepEqual(leds.slice(0, 16), leds.slice(32, 48));
-
-  const litPerFan = leds.slice(0, 16).filter((c) => c.r > 0 || c.g > 0 || c.b > 0).length;
-  assert.ok(litPerFan > 0 && litPerFan <= 7, `Expected 1..7 chasing arc LEDs per 16-LED fan, got ${litPerFan}`);
-});
-
 test('All chasing/running effects turn inactive LEDs strictly off (0,0,0) while running LEDs light up', () => {
   const ports = createDefaultPorts().map((p, idx) => ({
     ...p,
@@ -430,9 +378,6 @@ test('All chasing/running effects turn inactive LEDs strictly off (0,0,0) while 
     'TheaterChase',
     'Scanner',
     'Sparkle',
-    'BaoDaiGia',
-    'FanRingChase',
-    'SequentialFanChase',
   ];
 
   for (const effect of chasingEffects) {
@@ -455,84 +400,12 @@ test('All chasing/running effects turn inactive LEDs strictly off (0,0,0) while 
   }
 });
 
-test('SequentialFanChase runs one fan at a time in sequence and loops back to the first fan', () => {
-  // 2 ports x 16 LEDs + 1 port x 16 LEDs = 3 sequential fans
-  const ports = createDefaultPorts().map((p, idx) => ({
-    ...p,
-    enabled: idx < 3,
-    ledCount: 16,
-  }));
-
-  const isLit = (leds: { r: number; g: number; b: number }[]) =>
-    leds.some((c) => c.r > 0 || c.g > 0 || c.b > 0);
-
-  // At speed=25 (speedFactor=1.0), rate is 0.9 fans/sec:
-  // t=200ms -> progress=0.18 -> Fan 1 (Port 1) active
-  const f1 = renderAllPortsFrame(ports, {
-    effect: 'SequentialFanChase',
-    primaryColorHex: '#00F5D4',
-    secondaryColorHex: '#38BDF8',
-    speed: 25,
-    brightnessPercent: 70,
-    unlockFullPower: false,
-    channelOrder: 'RGB',
-    timestampMs: 200,
-  });
-  assert.equal(isLit(f1[1]), true);
-  assert.equal(isLit(f1[2]), false);
-  assert.equal(isLit(f1[3]), false);
-
-  // t=1300ms -> progress=1.17 -> Fan 2 (Port 2) active
-  const f2 = renderAllPortsFrame(ports, {
-    effect: 'SequentialFanChase',
-    primaryColorHex: '#00F5D4',
-    secondaryColorHex: '#38BDF8',
-    speed: 25,
-    brightnessPercent: 70,
-    unlockFullPower: false,
-    channelOrder: 'RGB',
-    timestampMs: 1300,
-  });
-  assert.equal(isLit(f2[1]), false);
-  assert.equal(isLit(f2[2]), true);
-  assert.equal(isLit(f2[3]), false);
-
-  // t=2400ms -> progress=2.16 -> Fan 3 (Port 3) active
-  const f3 = renderAllPortsFrame(ports, {
-    effect: 'SequentialFanChase',
-    primaryColorHex: '#00F5D4',
-    secondaryColorHex: '#38BDF8',
-    speed: 25,
-    brightnessPercent: 70,
-    unlockFullPower: false,
-    channelOrder: 'RGB',
-    timestampMs: 2400,
-  });
-  assert.equal(isLit(f3[1]), false);
-  assert.equal(isLit(f3[2]), false);
-  assert.equal(isLit(f3[3]), true);
-
-  // t=3600ms -> progress=3.24 -> wraps mod 3 to 0.24 -> back to Fan 1 (Port 1)
-  const fLoop = renderAllPortsFrame(ports, {
-    effect: 'SequentialFanChase',
-    primaryColorHex: '#00F5D4',
-    secondaryColorHex: '#38BDF8',
-    speed: 25,
-    brightnessPercent: 70,
-    unlockFullPower: false,
-    channelOrder: 'RGB',
-    timestampMs: 3600,
-  });
-  assert.equal(isLit(fLoop[1]), true);
-  assert.equal(isLit(fLoop[2]), false);
-  assert.equal(isLit(fLoop[3]), false);
-});
-
-test('reorderPortsById updates SequentialFanChase order while preserving physical portIds and sortPortsByPhysicalId restores 1..10', () => {
+test('reorderPortsById updates Merge Meteor order while preserving physical portIds and sortPortsByPhysicalId restores 1..10', () => {
   const initial = createDefaultPorts().map((p, idx) => ({
     ...p,
     enabled: idx < 3,
     ledCount: 16,
+    routingMode: 'Merge' as const,
   }));
 
   const reordered = reorderPortsById(initial, 3, 1);
@@ -546,24 +419,23 @@ test('reorderPortsById updates SequentialFanChase order while preserving physica
     [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
   );
 
-  // At t=200ms, the first fan in reordered sequence is Port 3 instead of Port 1
+  // At t=100ms, Meteor head is at the start of the merged chain -> Port 3 is lit first instead of Port 1
   const frame = renderAllPortsFrame(reordered, {
-    effect: 'SequentialFanChase',
+    effect: 'Meteor',
     primaryColorHex: '#FF00AA',
     secondaryColorHex: '#38BDF8',
     speed: 25,
     brightnessPercent: 70,
     unlockFullPower: false,
     channelOrder: 'RGB',
-    timestampMs: 200,
+    timestampMs: 100,
   });
   const isLit = (leds: { r: number; g: number; b: number }[]) =>
     leds.some((c) => c.r > 0 || c.g > 0 || c.b > 0);
   assert.equal(isLit(frame[3]), true);
   assert.equal(isLit(frame[1]), false);
-  assert.equal(isLit(frame[2]), false);
 
-  // Physical packet serializer still maps Port 01..Port 03 by physical portId (LEDs 32..47 hold Port 03)
+  // Physical packet serializer still maps Port 01..Port 03 by physical portId (LEDs 0..15 for Port 01 are off)
   const pkts = buildUmbraDirectRgbPackets({
     ports: reordered,
     portFrames: frame,
@@ -572,7 +444,6 @@ test('reorderPortsById updates SequentialFanChase order while preserving physica
     unlockFullPower: true,
   });
   assert.ok(pkts.length >= 3);
-  // Packet 1 (LEDs 0..19 -> Port 01 [0..15] off) must have zeros for first 16 LEDs
   assert.equal(pkts[0].payload[3], 0);
   assert.equal(pkts[0].payload[4], 0);
   assert.equal(pkts[0].payload[5], 0);
@@ -582,5 +453,178 @@ test('reorderPortsById updates SequentialFanChase order while preserving physica
     restored.map((p) => p.portId),
     [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
   );
+});
+
+test('sanitizePersistedState and selectPreferredPersistedState preserve custom port order and fallback removed effects', () => {
+  const base = createDefaultPersistedState();
+  const customPorts = reorderPortsById(base.ports, 4, 1).map((p) =>
+    p.portId === 6 ? { ...p, enabled: false, ledCount: 30, routingMode: 'Merge' as const } : p
+  );
+
+  const serverSaved = sanitizePersistedState(
+    {
+      ports: customPorts,
+      activeEffect: 'Meteor',
+      primaryColorHex: '#FF00AA',
+      speed: 75,
+      brightnessPercent: 85,
+      unlockFullPower: true,
+      keepRunningOnClose: true,
+      updatedAt: 2000,
+    },
+    base
+  );
+
+  assert.deepEqual(
+    serverSaved.ports.map((p) => p.portId),
+    [4, 1, 2, 3, 5, 6, 7, 8, 9, 10]
+  );
+  assert.equal(serverSaved.ports.find((p) => p.portId === 6)?.enabled, false);
+  assert.equal(serverSaved.ports.find((p) => p.portId === 6)?.ledCount, 30);
+  assert.equal(serverSaved.unlockFullPower, true);
+
+  // Removed legacy effect names safely fall back to Rainbow
+  const legacyFallback = sanitizePersistedState({ activeEffect: 'BaoDaiGia' }, base);
+  assert.equal(legacyFallback.activeEffect, 'Rainbow');
+
+  // If browser storage was cleared (null) after reboot, server state wins
+  assert.equal(selectPreferredPersistedState(null, serverSaved, true), serverSaved);
+
+  // If browser has an older timestamp, server state wins
+  const olderLocal = sanitizePersistedState({ activeEffect: 'Rainbow', updatedAt: 1000 }, base);
+  assert.equal(selectPreferredPersistedState(olderLocal, serverSaved, true), serverSaved);
+
+  // If browser has a newer timestamp, local state wins
+  const newerLocal = sanitizePersistedState({ activeEffect: 'TheaterChase', updatedAt: 3000 }, base);
+  assert.equal(selectPreferredPersistedState(newerLocal, serverSaved, true), newerLocal);
+});
+
+test('renderAllPortsFrame returns empty array for 0-LED ports and normalizePortList allows up to 255 LEDs', () => {
+  const base = createDefaultPersistedState();
+  const ports = base.ports.map((p) => {
+    if (p.portId === 3) return { ...p, ledCount: 0, enabled: true, routingMode: 'Merge' as const };
+    if (p.portId === 9) return { ...p, ledCount: 200, enabled: true, routingMode: 'Merge' as const };
+    return { ...p, enabled: false };
+  });
+
+  const normalized = sanitizePersistedState({ ports }, base);
+  assert.equal(normalized.ports.find((p) => p.portId === 9)?.ledCount, 200);
+
+  const frames = renderAllPortsFrame(normalized.ports, {
+    effect: 'Static',
+    primaryColorHex: '#112233',
+    secondaryColorHex: '#445566',
+    speed: 50,
+    brightnessPercent: 70,
+    unlockFullPower: false,
+    channelOrder: 'RGB',
+    timestampMs: 0,
+  });
+  assert.deepEqual(frames[3], []);
+  assert.equal(frames[9].length, 200);
+});
+
+test('Meteor effect produces a crisp short meteor streak across 260 Merge LEDs with >=85% LEDs strictly off', () => {
+  const counts = [32, 32, 0, 68, 0, 0, 0, 0, 96, 32];
+  const ports = createDefaultPorts().map((p, idx) => ({
+    ...p,
+    ledCount: counts[idx],
+    enabled: counts[idx] > 0,
+    routingMode: 'Merge' as const,
+  }));
+
+  const frame = renderAllPortsFrame(ports, {
+    effect: 'Meteor',
+    primaryColorHex: '#CCB30F',
+    secondaryColorHex: '#38BDF8',
+    speed: 50,
+    brightnessPercent: 70,
+    unlockFullPower: false,
+    channelOrder: 'RGB',
+    timestampMs: 420,
+  });
+
+  const allLeds = Object.values(frame).flat();
+  const offCount = allLeds.filter((c) => c.r === 0 && c.g === 0 && c.b === 0).length;
+  const litCount = allLeds.length - offCount;
+  assert.equal(allLeds.length, 260);
+  assert.ok(litCount >= 6 && litCount <= 30, `Expected tight decisive meteor streak (6..30 LEDs), got ${litCount}`);
+  assert.ok(offCount >= 230, `Expected >=230/260 LEDs strictly off, got ${offCount}`);
+});
+
+test('reverseDirection and per-port reversed flip LED animation order cleanly across Sync and Merge', () => {
+  const base = createDefaultPersistedState();
+  const ports = base.ports.map((p, idx) => ({
+    ...p,
+    ledCount: 16,
+    enabled: idx < 2,
+    routingMode: 'Merge' as const,
+  }));
+
+  const forward = renderAllPortsFrame(ports, {
+    effect: 'Meteor',
+    primaryColorHex: '#00F5D4',
+    secondaryColorHex: '#38BDF8',
+    speed: 50,
+    brightnessPercent: 70,
+    unlockFullPower: false,
+    channelOrder: 'RGB',
+    timestampMs: 420,
+    reverseDirection: false,
+  });
+
+  const reversed = renderAllPortsFrame(ports, {
+    effect: 'Meteor',
+    primaryColorHex: '#00F5D4',
+    secondaryColorHex: '#38BDF8',
+    speed: 50,
+    brightnessPercent: 70,
+    unlockFullPower: false,
+    channelOrder: 'RGB',
+    timestampMs: 420,
+    reverseDirection: true,
+  });
+
+  const forwardMerged = [...forward[1], ...forward[2]];
+  const reversedMerged = [...reversed[1], ...reversed[2]];
+  assert.deepEqual(reversedMerged, [...forwardMerged].reverse());
+
+  // Per-port reverse flips only Port 1 in Sync mode while leaving Port 2 forward
+  const syncPorts = ports.map((p) => ({
+    ...p,
+    routingMode: 'Sync' as const,
+    reversed: p.portId === 1,
+  }));
+  const syncForward = renderAllPortsFrame(
+    ports.map((p) => ({ ...p, routingMode: 'Sync' as const })),
+    {
+      effect: 'Meteor',
+      primaryColorHex: '#00F5D4',
+      secondaryColorHex: '#38BDF8',
+      speed: 50,
+      brightnessPercent: 70,
+      unlockFullPower: false,
+      channelOrder: 'RGB',
+      timestampMs: 420,
+    }
+  );
+  const syncPort1Flipped = renderAllPortsFrame(syncPorts, {
+    effect: 'Meteor',
+    primaryColorHex: '#00F5D4',
+    secondaryColorHex: '#38BDF8',
+    speed: 50,
+    brightnessPercent: 70,
+    unlockFullPower: false,
+    channelOrder: 'RGB',
+    timestampMs: 420,
+  });
+
+  assert.deepEqual(syncPort1Flipped[1], [...syncForward[1]].reverse());
+  assert.deepEqual(syncPort1Flipped[2], syncForward[2]);
+
+  const saved = sanitizePersistedState({ ports: syncPorts, reverseDirection: true }, base);
+  assert.equal(saved.reverseDirection, true);
+  assert.equal(saved.ports.find((p) => p.portId === 1)?.reversed, true);
+  assert.equal(saved.ports.find((p) => p.portId === 2)?.reversed, false);
 });
 

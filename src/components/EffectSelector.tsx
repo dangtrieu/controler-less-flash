@@ -1,4 +1,5 @@
 import React from 'react';
+import { ArrowLeftRight } from 'lucide-react';
 import { EffectType } from '../hid/asiahorseProtocol';
 
 interface EffectSelectorProps {
@@ -8,6 +9,8 @@ interface EffectSelectorProps {
   onChangeSpeed: (speed: number) => void;
   fpsTarget: 30 | 60;
   onChangeFpsTarget: (fps: 30 | 60) => void;
+  reverseDirection: boolean;
+  onToggleReverseDirection: () => void;
 }
 
 const EFFECTS_CATALOG: Array<{
@@ -44,7 +47,7 @@ const EFFECTS_CATALOG: Array<{
     id: 'Meteor',
     name: 'Meteor Shower',
     category: 'Động 60fps',
-    description: 'Vệt sao băng quét vòng quạt với đuôi tàn dần, các LED khác tắt hẳn.',
+    description: 'Vệt sao băng đầu sáng sắc nét, đuôi ngắt dứt khoát và toàn bộ LED khác tắt hẳn.',
   },
   {
     id: 'TheaterChase',
@@ -69,24 +72,6 @@ const EFFECTS_CATALOG: Array<{
     name: 'Thermal Ember',
     category: 'Động 60fps',
     description: 'Hiệu ứng lửa than hồng bập bùng đỏ → cam → vàng giữ công suất 5V ổn định.',
-  },
-  {
-    id: 'BaoDaiGia',
-    name: 'Bảo Đại Gia',
-    category: 'Mix Độc quyền',
-    description: 'Mix tia chạy kết hợp chớp nháy gắt màu chính/phụ, toàn bộ các bóng LED còn lại tắt hẳn.',
-  },
-  {
-    id: 'FanRingChase',
-    name: 'Đuổi Từng Fan (Xoay Vòng)',
-    category: 'Vành quạt',
-    description: 'Mỗi vòng quạt (16 LED) chạy vệt đuổi xoay tròn đồng thời, đổi sắc từ màu chính sang màu phụ.',
-  },
-  {
-    id: 'SequentialFanChase',
-    name: 'Đuổi Tuần Tự Từng Fan',
-    category: 'Vành quạt',
-    description: 'Chạy vệt LED xoay vòng lần lượt từng quạt một (Fan 1 → Fan cuối) rồi quay lại từ đầu.',
   },
   {
     id: 'MusicSync',
@@ -115,6 +100,8 @@ export const EffectSelector: React.FC<EffectSelectorProps> = ({
   onChangeSpeed,
   fpsTarget,
   onChangeFpsTarget,
+  reverseDirection,
+  onToggleReverseDirection,
 }) => {
   return (
     <section
@@ -193,7 +180,7 @@ export const EffectSelector: React.FC<EffectSelectorProps> = ({
         })}
       </div>
 
-      {/* Animation Speed Control */}
+      {/* Animation Speed & Direction Control */}
       <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-slate-800/80">
         <div className="flex items-center gap-3 flex-1 min-w-[220px]">
           <label
@@ -215,6 +202,21 @@ export const EffectSelector: React.FC<EffectSelectorProps> = ({
             {speed}%
           </span>
         </div>
+
+        <button
+          type="button"
+          onClick={onToggleReverseDirection}
+          aria-pressed={reverseDirection}
+          title="Đảo ngược chiều chạy của hiệu ứng LED (Thuận / Ngược)"
+          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            reverseDirection
+              ? 'bg-amber-500/15 text-amber-300 border-amber-500/50 hover:bg-amber-500/25'
+              : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700 hover:text-slate-100'
+          }`}
+        >
+          <ArrowLeftRight className="w-3.5 h-3.5" />
+          <span>{reverseDirection ? 'Chiều chạy: Đảo ngược ↺' : 'Chiều chạy: Thuận ↻'}</span>
+        </button>
       </div>
     </section>
   );

@@ -57,9 +57,6 @@ export const ALL_EFFECT_TYPES = [
   'Scanner',
   'Sparkle',
   'Fire',
-  'BaoDaiGia',
-  'FanRingChase',
-  'SequentialFanChase',
   'MusicSync',
   'ScreenSync',
   'TempSync',
@@ -84,6 +81,7 @@ export interface PortConfig {
   routingMode: PortRoutingMode;
   effectOverride?: EffectType;
   customColor: string; // HEX
+  reversed?: boolean; // Flip LED animation direction on this port
 }
 
 /**

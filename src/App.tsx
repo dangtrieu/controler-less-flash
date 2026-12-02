@@ -25,9 +25,13 @@ import {
 } from './hid/asiahorseProtocol';
 import { HidConnectionInfo, WebHidManager } from './hid/webHidManager';
 import {
+  createDefaultPersistedState,
   createDefaultPorts,
+  PersistedStudioState,
   renderAllPortsFrame,
   reorderPortsById,
+  sanitizePersistedState,
+  selectPreferredPersistedState,
   sortPortsByPhysicalId,
 } from './engine/effectsEngine';
 import {
@@ -41,21 +45,9 @@ import { EffectSelector } from './components/EffectSelector';
 import { PortGrid } from './components/PortGrid';
 import { AdvancedSyncPanel } from './components/AdvancedSyncPanel';
 import { ProtocolInspector } from './components/ProtocolInspector';
-import { Download, Play, Pause, PowerOff, RefreshCw, RotateCcw, ScanSearch, Usb } from 'lucide-react';
+import { Cpu, Download, Play, Pause, PowerOff, RefreshCw, RotateCcw, ScanSearch, Usb } from 'lucide-react';
 
 const LOCAL_STORAGE_KEY = 'rgb_sync_studio_umbra_v2_config_v2';
-
-interface PersistedStudioConfig {
-  ports: PortConfig[];
-  primaryColorHex: string;
-  secondaryColorHex: string;
-  channelOrder: ChannelOrder;
-  brightnessPercent: number;
-  activeEffect: EffectType;
-  speed: number;
-  adapterConfig?: Ch55xHeaderAdapterConfig;
-  keepAliveOnSleep?: boolean;
-}
 
 interface NativeBridgeStatus {
   available: boolean;
@@ -66,13 +58,17 @@ interface NativeBridgeStatus {
   detectedTopology: UmbraTopologyRecord[] | null;
   packetsSent: number;
   lastError: string | null;
+  hasPersistedState?: boolean;
+  startupEnabled?: boolean;
+  stateFilePath?: string;
 }
 
-function loadSavedStudioConfig(): Partial<PersistedStudioConfig> | null {
+function loadSavedStudioConfig(): PersistedStudioState | null {
   try {
     const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY);
     if (!raw) return null;
-    return JSON.parse(raw) as Partial<PersistedStudioConfig>;
+    const parsed = JSON.parse(raw) as unknown;
+    return sanitizePersistedState(parsed, createDefaultPersistedState());
   } catch {
     return null;
   }
@@ -85,6 +81,10 @@ export default function App() {
   );
 
   const savedConfig = useMemo(() => loadSavedStudioConfig(), []);
+  const hasSavedConfigRef = useRef<boolean>(Boolean(savedConfig));
+  const bridgeHydratedRef = useRef<boolean>(false);
+  const isHydratingFromBridgeRef = useRef<boolean>(false);
+  const stateUpdatedAtRef = useRef<number>(savedConfig?.updatedAt ?? 0);
 
   const [activeSection, setActiveSection] = useState<
     'workspace' | 'ports' | 'sync' | 'protocol'
@@ -114,23 +114,31 @@ export default function App() {
   const [brightnessPercent, setBrightnessPercent] = useState<number>(
     () => savedConfig?.brightnessPercent ?? 70
   );
-  const [unlockFullPower, setUnlockFullPower] = useState<boolean>(false);
-  const [panicBlackoutActive, setPanicBlackoutActive] = useState<boolean>(false);
+  const [unlockFullPower, setUnlockFullPower] = useState<boolean>(
+    () => savedConfig?.unlockFullPower ?? false
+  );
+  const [panicBlackoutActive, setPanicBlackoutActive] = useState<boolean>(
+    () => savedConfig?.panicBlackoutActive ?? false
+  );
 
   const [activeEffect, setActiveEffect] = useState<EffectType>(
     () => savedConfig?.activeEffect || 'Rainbow'
   );
   const [speed, setSpeed] = useState<number>(() => savedConfig?.speed ?? 50);
-  const [fpsTarget, setFpsTarget] = useState<30 | 60>(60);
-  const [engineRunning, setEngineRunning] = useState<boolean>(true);
+  const [fpsTarget, setFpsTarget] = useState<30 | 60>(
+    () => savedConfig?.fpsTarget ?? 60
+  );
+  const [engineRunning, setEngineRunning] = useState<boolean>(
+    () => savedConfig?.engineRunning ?? true
+  );
 
   const [adapterConfig, setAdapterConfig] = useState<Ch55xHeaderAdapterConfig>(
     () => savedConfig?.adapterConfig || DEFAULT_CH55X_ADAPTER
   );
 
-  const [bpm, setBpm] = useState<number>(124);
-  const [cpuTemp, setCpuTemp] = useState<number>(48);
-  const [gpuTemp, setGpuTemp] = useState<number>(58);
+  const [bpm, setBpm] = useState<number>(() => savedConfig?.bpm ?? 124);
+  const [cpuTemp, setCpuTemp] = useState<number>(() => savedConfig?.cpuTemp ?? 48);
+  const [gpuTemp, setGpuTemp] = useState<number>(() => savedConfig?.gpuTemp ?? 58);
   const [syncStatusMessage, setSyncStatusMessage] = useState<string | null>(
     null
   );
@@ -140,6 +148,12 @@ export default function App() {
   const [timestampMs, setTimestampMs] = useState<number>(0);
   const [keepAliveOnSleep, setKeepAliveOnSleep] = useState<boolean>(
     () => savedConfig?.keepAliveOnSleep ?? true
+  );
+  const [keepRunningOnClose, setKeepRunningOnClose] = useState<boolean>(
+    () => savedConfig?.keepRunningOnClose ?? true
+  );
+  const [reverseDirection, setReverseDirection] = useState<boolean>(
+    () => savedConfig?.reverseDirection ?? false
   );
   const [backgroundWorkerActive, setBackgroundWorkerActive] = useState<boolean>(false);
   const [audioData, setAudioData] = useState<AudioSpectrumData>(() =>
@@ -151,17 +165,30 @@ export default function App() {
 
   // Persist configuration to localStorage whenever ports, colors, or protocol adapter changes
   useEffect(() => {
+    if (!isHydratingFromBridgeRef.current) {
+      stateUpdatedAtRef.current = Date.now();
+    }
     try {
-      const toSave: PersistedStudioConfig = {
+      const toSave: PersistedStudioState = {
         ports,
         primaryColorHex,
         secondaryColorHex,
         channelOrder,
         brightnessPercent,
+        unlockFullPower,
         activeEffect,
         speed,
+        fpsTarget,
+        engineRunning,
+        panicBlackoutActive,
         adapterConfig,
         keepAliveOnSleep,
+        keepRunningOnClose,
+        reverseDirection,
+        bpm,
+        cpuTemp,
+        gpuTemp,
+        updatedAt: stateUpdatedAtRef.current,
       };
       window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(toSave));
     } catch {
@@ -173,10 +200,19 @@ export default function App() {
     secondaryColorHex,
     channelOrder,
     brightnessPercent,
+    unlockFullPower,
     activeEffect,
     speed,
+    fpsTarget,
+    engineRunning,
+    panicBlackoutActive,
     adapterConfig,
     keepAliveOnSleep,
+    keepRunningOnClose,
+    reverseDirection,
+    bpm,
+    cpuTemp,
+    gpuTemp,
   ]);
 
   // Compute all 10 port LED frames for UI preview
@@ -202,6 +238,7 @@ export default function App() {
       unlockFullPower,
       channelOrder,
       timestampMs,
+      reverseDirection,
       audioLevels: {
         bass: audioData.bass,
         mid: audioData.mid,
@@ -222,6 +259,7 @@ export default function App() {
     unlockFullPower,
     channelOrder,
     timestampMs,
+    reverseDirection,
     audioData,
     screenZones,
     cpuTemp,
@@ -303,6 +341,8 @@ export default function App() {
     cpuTemp,
     gpuTemp,
     keepAliveOnSleep,
+    keepRunningOnClose,
+    reverseDirection,
   });
   engineStateRef.current = {
     ports,
@@ -318,6 +358,35 @@ export default function App() {
     cpuTemp,
     gpuTemp,
     keepAliveOnSleep,
+    keepRunningOnClose,
+    reverseDirection,
+  };
+
+  const applyPersistedStateToUi = (nextState: PersistedStudioState) => {
+    isHydratingFromBridgeRef.current = true;
+    stateUpdatedAtRef.current = nextState.updatedAt;
+    hasSavedConfigRef.current = true;
+    setPorts(nextState.ports);
+    setActiveEffect(nextState.activeEffect);
+    setPrimaryColorHex(nextState.primaryColorHex);
+    setSecondaryColorHex(nextState.secondaryColorHex);
+    setSpeed(nextState.speed);
+    setBrightnessPercent(nextState.brightnessPercent);
+    setUnlockFullPower(nextState.unlockFullPower);
+    setChannelOrder(nextState.channelOrder);
+    setFpsTarget(nextState.fpsTarget);
+    setEngineRunning(nextState.engineRunning);
+    setPanicBlackoutActive(nextState.panicBlackoutActive);
+    setKeepAliveOnSleep(nextState.keepAliveOnSleep);
+    setKeepRunningOnClose(nextState.keepRunningOnClose);
+    setReverseDirection(nextState.reverseDirection);
+    setBpm(nextState.bpm);
+    setCpuTemp(nextState.cpuTemp);
+    setGpuTemp(nextState.gpuTemp);
+    setAdapterConfig(nextState.adapterConfig);
+    window.setTimeout(() => {
+      isHydratingFromBridgeRef.current = false;
+    }, 0);
   };
 
   const effectiveConnectionInfo: HidConnectionInfo = useMemo(() => {
@@ -368,19 +437,57 @@ export default function App() {
         engineRunning,
         panicBlackoutActive,
         keepAliveOnSleep: s.keepAliveOnSleep,
+        keepRunningOnClose: s.keepRunningOnClose,
+        reverseDirection: s.reverseDirection,
         isTabVisible,
         bpm: s.bpm,
         cpuTemp: s.cpuTemp,
         gpuTemp: s.gpuTemp,
+        adapterConfig: s.adapterConfig,
         reportId: s.adapterConfig.reportId,
+        updatedAt: stateUpdatedAtRef.current,
       }),
     }).catch(() => {});
   };
 
-  // Connect to local Native OS HID Bridge (immune to browser tab/game throttling) with WebHID fallback
+  // Connect to local Native OS HID Bridge & sync disk-persisted config without overwriting saved ports on reconnect
   useEffect(() => {
     let es: EventSource | null = null;
     let disposed = false;
+
+    void fetch('/api/hid/state')
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          json: {
+            hasPersistedState?: boolean;
+            state?: PersistedStudioState;
+          } | null
+        ) => {
+          if (disposed) return;
+          if (json?.state) {
+            const sanitizedServer = sanitizePersistedState(
+              json.state,
+              createDefaultPersistedState()
+            );
+            const preferred = selectPreferredPersistedState(
+              savedConfig,
+              sanitizedServer,
+              Boolean(json.hasPersistedState)
+            );
+            if (preferred === sanitizedServer && json.hasPersistedState) {
+              applyPersistedStateToUi(sanitizedServer);
+            } else if (savedConfig) {
+              hasSavedConfigRef.current = true;
+            }
+          }
+          bridgeHydratedRef.current = true;
+          sendBridgeState();
+        }
+      )
+      .catch(() => {
+        bridgeHydratedRef.current = true;
+      });
 
     try {
       es = new EventSource('/api/hid/events');
@@ -391,7 +498,13 @@ export default function App() {
           setBridgeStatus(payload);
           if (payload.connected) {
             void hidManagerRef.current.disconnect();
-            if (!bridgeTopologyAppliedRef.current && payload.detectedTopology) {
+            // Never overwrite user's saved port order/LEDs/enabled state on boot or reconnect
+            if (
+              !bridgeTopologyAppliedRef.current &&
+              payload.detectedTopology &&
+              !hasSavedConfigRef.current &&
+              !payload.hasPersistedState
+            ) {
               bridgeTopologyAppliedRef.current = true;
               applyHubTopology(payload.detectedTopology);
             }
@@ -407,13 +520,17 @@ export default function App() {
         setBridgeStatus(null);
         void hidManagerRef.current.tryReconnectPairedHub().then((status) => {
           setConnectionInfo({ ...status });
-          applyHubTopology(status.detectedTopology);
+          if (!hasSavedConfigRef.current) {
+            applyHubTopology(status.detectedTopology);
+          }
         });
       };
     } catch {
       void hidManagerRef.current.tryReconnectPairedHub().then((status) => {
         setConnectionInfo({ ...status });
-        applyHubTopology(status.detectedTopology);
+        if (!hasSavedConfigRef.current) {
+          applyHubTopology(status.detectedTopology);
+        }
       });
     }
 
@@ -423,7 +540,9 @@ export default function App() {
           return;
         }
         setConnectionInfo({ ...status });
-        applyHubTopology(status.detectedTopology);
+        if (!hasSavedConfigRef.current) {
+          applyHubTopology(status.detectedTopology);
+        }
       }
     );
 
@@ -469,7 +588,8 @@ export default function App() {
 
   // Push config updates immediately to Native OS HID Bridge whenever user changes any setting
   useEffect(() => {
-    if (!bridgeStatus?.available) return;
+    if (!bridgeStatus?.available || !bridgeHydratedRef.current) return;
+    hasSavedConfigRef.current = true;
     sendBridgeState();
   }, [
     bridgeStatus?.available,
@@ -485,10 +605,12 @@ export default function App() {
     engineRunning,
     panicBlackoutActive,
     keepAliveOnSleep,
+    keepRunningOnClose,
+    reverseDirection,
     bpm,
     cpuTemp,
     gpuTemp,
-    adapterConfig.reportId,
+    adapterConfig,
   ]);
 
   // Hold a Web Lock while streaming & keepAliveOnSleep is ON so Chromium does not freeze or discard this tab
@@ -587,6 +709,7 @@ export default function App() {
         unlockFullPower: snapshot.unlockFullPower,
         channelOrder: snapshot.channelOrder,
         timestampMs: elapsedMs,
+        reverseDirection: snapshot.reverseDirection,
         audioLevels: {
           bass: sampledAudio.bass,
           mid: sampledAudio.mid,
@@ -682,14 +805,16 @@ export default function App() {
     if (bridgeStatus?.available) {
       await hidManagerRef.current.disconnect();
       const st = await callBridgeAction('connect');
-      if (st?.detectedTopology) {
+      if (st?.detectedTopology && !hasSavedConfigRef.current && !st.hasPersistedState) {
         applyHubTopology(st.detectedTopology);
       }
       return;
     }
     const status = await hidManagerRef.current.requestRealHub();
     setConnectionInfo({ ...status });
-    applyHubTopology(status.detectedTopology);
+    if (!hasSavedConfigRef.current) {
+      applyHubTopology(status.detectedTopology);
+    }
   };
 
   const handleDisconnectWebHid = async () => {
@@ -781,7 +906,7 @@ export default function App() {
     );
   };
 
-  // Handler: Reorder ports visually and for Merge / SequentialFanChase order
+  // Handler: Reorder ports visually and for Merge sequence order
   const handleReorderPorts = (sourcePortId: number, targetPortId: number) => {
     setPorts((prev) => reorderPortsById(prev, sourcePortId, targetPortId));
   };
@@ -805,10 +930,10 @@ export default function App() {
     const staticColor = hexToRgb(primaryColorHex);
     const staticFrames: Record<number, RGBColor[]> = {};
     for (const port of updatedPorts) {
-      staticFrames[port.portId] = Array.from(
-        { length: Math.max(1, port.ledCount) },
-        () => staticColor
-      );
+      staticFrames[port.portId] =
+        port.ledCount > 0
+          ? Array.from({ length: port.ledCount }, () => staticColor)
+          : [];
     }
 
     const packets = buildUmbraDirectRgbPackets({
@@ -833,6 +958,11 @@ export default function App() {
   const handleSetAllEnabled = (enabled: boolean) => {
     setPanicBlackoutActive(false);
     setPorts((prev) => prev.map((p) => ({ ...p, enabled })));
+  };
+
+  const handleSetAllReversed = (reversed: boolean) => {
+    setPanicBlackoutActive(false);
+    setPorts((prev) => prev.map((p) => ({ ...p, reversed })));
   };
 
   const handleToggleUnlockFullPower = (unlock: boolean) => {
@@ -887,6 +1017,7 @@ export default function App() {
         unlockFullPower,
         speed,
         fpsTarget,
+        reverseDirection,
       },
       ports,
     };
@@ -905,6 +1036,7 @@ export default function App() {
   };
 
   const handleResetDefaults = () => {
+    hasSavedConfigRef.current = false;
     setPanicBlackoutActive(false);
     setSelectedPortId(1);
     setPorts(createDefaultPorts());
@@ -918,6 +1050,8 @@ export default function App() {
     setFpsTarget(60);
     setEngineRunning(true);
     setKeepAliveOnSleep(true);
+    setKeepRunningOnClose(true);
+    setReverseDirection(false);
     setBpm(124);
     setCpuTemp(48);
     setGpuTemp(58);
@@ -931,6 +1065,9 @@ export default function App() {
       window.localStorage.removeItem(LOCAL_STORAGE_KEY);
     } catch {
       // Ignore
+    }
+    if (bridgeStatus?.available) {
+      void callBridgeAction('resetSavedState');
     }
   };
 
@@ -1038,6 +1175,43 @@ export default function App() {
                 )}
               </button>
 
+              {bridgeStatus?.available && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setKeepRunningOnClose((prev) => !prev)}
+                    aria-pressed={keepRunningOnClose}
+                    title="Khi BẬT: đóng trình duyệt vẫn giữ service Windows chạy LED liên tục. Khi TẮT: đóng trình duyệt sau 3 giây sẽ tắt LED."
+                    className={`px-3 py-1.5 text-xs font-semibold rounded-lg border flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      keepRunningOnClose
+                        ? 'bg-emerald-950/80 text-emerald-300 border-emerald-700/60 hover:bg-emerald-900/80'
+                        : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                    }`}
+                  >
+                    <span>{keepRunningOnClose ? 'Đóng Web vẫn chạy: BẬT' : 'Đóng Web vẫn chạy: TẮT'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void callBridgeAction('setStartup', {
+                        enabled: !bridgeStatus.startupEnabled,
+                      })
+                    }
+                    aria-pressed={Boolean(bridgeStatus.startupEnabled)}
+                    title="Đăng ký tự chạy ngầm service ngay khi mở máy Windows để đèn tự chạy đúng cấu hình cũ trước cả khi mở trình duyệt"
+                    className={`px-3 py-1.5 text-xs font-semibold rounded-lg border flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      bridgeStatus.startupEnabled
+                        ? 'bg-sky-950/80 text-sky-300 border-sky-700/60 hover:bg-sky-900/80'
+                        : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                    }`}
+                  >
+                    <Cpu className="w-3.5 h-3.5" />
+                    <span>{bridgeStatus.startupEnabled ? 'Tự chạy mở máy: BẬT' : 'Tự chạy mở máy: TẮT'}</span>
+                  </button>
+                </>
+              )}
+
               <button
                 type="button"
                 onClick={handleExportProfileJson}
@@ -1094,7 +1268,9 @@ export default function App() {
               </div>
               <div className="text-slate-400 mt-0.5">
                 {effectiveConnectionInfo.mode === 'native-bridge' && keepAliveOnSleep
-                  ? 'Toàn quyền Windows HID khi chơi game · Tự tắt khi đóng trình duyệt'
+                  ? keepRunningOnClose
+                    ? 'Lưu cấu hình trên đĩa Windows · Chạy nền cả khi đóng Web · Mở máy tự đồng bộ lại'
+                    : 'Toàn quyền Windows HID khi chơi game · Tự tắt khi đóng trình duyệt'
                   : keepAliveOnSleep
                   ? 'Giữ stream khi chuyển tab/game · Tự nối lại sau Sleep'
                   : 'Chỉ stream khi tab đang mở (đã tắt chạy nền)'}
@@ -1132,6 +1308,23 @@ export default function App() {
               </div>
             </div>
           </div>
+
+          {bridgeStatus?.available && (
+            <div className="px-3.5 py-2.5 rounded-lg bg-slate-950/70 border border-slate-800/80 text-xs text-slate-300 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Cấu hình (10 Port, thứ tự kênh, màu, hiệu ứng) tự động lưu trên đĩa Windows. Khi tắt
+                nguồn PC (Shutdown), nguồn SATA cấp đèn ngắt nên LED tắt và chip CH55x không lưu
+                hiệu ứng phần mềm; hãy bật{' '}
+                <strong className="text-sky-300">Tự chạy mở máy</strong> để vừa khởi động Windows
+                là tự kết nối &amp; chạy đúng cấu hình cũ ngay cả khi chưa mở trình duyệt.
+              </span>
+              {bridgeStatus.stateFilePath && (
+                <span className="font-mono text-[11px] text-slate-500 truncate max-w-full">
+                  {bridgeStatus.stateFilePath}
+                </span>
+              )}
+            </div>
+          )}
 
           {effectiveConnectionInfo.lastError && (
             <div
@@ -1182,6 +1375,8 @@ export default function App() {
               onChangeSpeed={setSpeed}
               fpsTarget={fpsTarget}
               onChangeFpsTarget={setFpsTarget}
+              reverseDirection={reverseDirection}
+              onToggleReverseDirection={() => setReverseDirection((prev) => !prev)}
             />
           </div>
         </div>
@@ -1191,13 +1386,18 @@ export default function App() {
           <PortGrid
             ports={ports}
             portFrames={portFrames}
+            detectedTopology={effectiveConnectionInfo.detectedTopology}
             selectedPortId={selectedPortId}
             onSelectPort={setSelectedPortId}
             onUpdatePort={handleUpdatePort}
+            onSyncPortsWithTopology={() =>
+              applyHubTopology(effectiveConnectionInfo.detectedTopology)
+            }
             onReorderPorts={handleReorderPorts}
             onResetPortOrder={handleResetPortOrder}
             onSetAllRoutingMode={handleSetAllRoutingMode}
             onSetAllEnabled={handleSetAllEnabled}
+            onSetAllReversed={handleSetAllReversed}
           />
         </div>
 
